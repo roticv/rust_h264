@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **Pictures with many slices no longer copy the whole picture per slice**:
+  before every slice after the first, the decoder (and each `ThreadedDecoder`
+  worker) cloned the picture's state to roll back to if the slice failed. At
+  1080p that made 8 slices per picture 22% slower, one slice per macroblock
+  row 3.4x slower, and one slice per macroblock (x264 `--slice-max-mbs 1`)
+  about 190x slower, 1.4 s per frame. The copy is gone; output of valid
+  streams is unchanged.
+- **A slice that fails in its macroblock layer keeps what it decoded**: the
+  macroblocks before the error stay in the picture, as in FFmpeg, instead of
+  the picture being rolled back to before the slice (or dropped, when it was
+  the first slice). The picture is output as usual, so `Decoder::decode_nal`
+  no longer reports such an error, and no longer drops the previous picture
+  when a new picture's first slice fails. Header errors are still reported.
 - **Intra 4x4/8x8 mode prediction no longer builds a picture-sized table
   per macroblock**: every I4x4 and I8x8 macroblock allocated and filled one
   flag per macroblock of the picture to look up two neighbours, so an intra

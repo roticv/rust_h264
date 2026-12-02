@@ -24,9 +24,10 @@
 //! test stream both ways and compare byte for byte.
 //!
 //! On streams with macroblock-level decode errors the threaded decoder
-//! conceals rather than drops: a picture whose slices all fail becomes a
-//! mid-grey stand-in, and rows published before a slice failed are kept.
-//! Output can then differ from the serial decoder.
+//! conceals rather than drops: as in the serial decoder, a slice that fails
+//! keeps the macroblocks it decoded before the error, and a picture whose
+//! worker panics becomes a mid-grey stand-in. Which errors are reported,
+//! and so which frames are output, can then differ from the serial decoder.
 //!
 //! Field pictures and MBAFF are supported.
 //!
@@ -545,17 +546,14 @@ fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
         // Rows a later slice may still write must not be deblocked or
         // published yet.
         sync.limit_mb = starts[k + 1..].iter().copied().min().unwrap_or(usize::MAX);
-        // Mirror the serial decoder's recovery: a failed slice leaves the
-        // picture as it was before that slice.
-        let backup = pending.clone();
-        let saved_unit = sync.next_unit;
+        // As in the serial decoder, a failed slice keeps the MBs it decoded
+        // before the error, and the picture carries on.
         match run_slice(plan, pending.take(), Some(&mut sync)) {
             Ok(ps) => pending = Some(ps),
-            Err(e) => {
-                pending = backup;
-                sync.next_unit = saved_unit;
+            Err(failure) => {
+                pending = Some(*failure.state);
                 if first_error.is_none() {
-                    first_error = Some(e);
+                    first_error = Some(failure.error);
                 }
             }
         }
@@ -729,17 +727,21 @@ mod tests {
         compare_all_meta(2, 2);
     }
 
-    /// A flipped SPS bit leaves an unpaired first field followed by frame
-    /// pictures. The metadata path outputs the same four frames as the plain
-    /// path: the lone field keeps its own metadata (the IDR NAL, index 3) and
-    /// does not pass it to the frame after it.
+    /// A flipped SPS bit turns the pictures into fields, and without NALs 15
+    /// and 17 (the fields that would pair with it) the IDR field is left
+    /// unpaired, followed by frames. The metadata path outputs the same
+    /// frames as the plain path: the lone field keeps its own metadata (the
+    /// IDR NAL, index 3) and does not pass it to the frame after it.
     #[test]
     fn unpaired_field_keeps_its_metadata() {
         let data = std::fs::read("testdata/cabac_b_test.h264").unwrap();
         let mut nals = parse_annex_b(&data);
         nals[0].rbsp.to_mut()[3] ^= 0x02;
+        nals.remove(17);
+        nals.remove(15);
         let plain = decode_threaded(&nals, 2);
-        assert_eq!(plain.len(), 4);
+        assert_eq!(plain.len(), 5);
+        assert_eq!(plain[0].height, 32, "the IDR field is output alone");
         let with_meta = decode_threaded_meta(&nals, 2, 16);
         let pocs = |frames: &[Frame]| frames.iter().map(|f| f.pic_order_cnt).collect::<Vec<_>>();
         let (frames, meta): (Vec<_>, Vec<_>) = with_meta.into_iter().unzip();

@@ -8,6 +8,9 @@ use libfuzzer_sys::fuzz_target;
 use rust_h264::decoder::Decoder;
 use rust_h264::nal::{parse_avcc, parse_avcc_config};
 
+#[path = "../common/limits.rs"]
+mod limits;
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 {
         return;
@@ -24,10 +27,14 @@ fuzz_target!(|data: &[u8]| {
 
     let mut decoder = Decoder::new();
     for nal in cfg.sps_nals.iter().chain(cfg.pps_nals.iter()) {
-        let _ = decoder.decode_nal(nal);
+        if !limits::too_large(nal) {
+            let _ = decoder.decode_nal(nal);
+        }
     }
     for nal in parse_avcc(sample_data, cfg.length_size) {
-        let _ = decoder.decode_nal(&nal);
+        if !limits::too_large(&nal) {
+            let _ = decoder.decode_nal(&nal);
+        }
     }
     let _ = decoder.flush();
 });

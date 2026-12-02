@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -290,29 +291,15 @@ impl Decoder {
                 };
 
                 // Decode this slice (creates or continues PictureState).
-                // For CAVLC multi-slice, end-of-slice detection may fail,
-                // causing errors from reading past the slice boundary. If
-                // we had a pending picture, the already-decoded MBs are
-                // valid, so we treat the error as end-of-slice.
-                //
-                // Since decode_slice takes self.pending via take(), we must
-                // save a backup for continuation slices so we can restore it
-                // if the decode fails mid-slice.
-                let had_pending = !is_new_picture && self.pending.is_some();
-                let pending_backup = if had_pending {
-                    self.pending.clone()
-                } else {
-                    None
-                };
+                // A slice that fails in its macroblock layer keeps the MBs
+                // it decoded before the error in the pending picture, which
+                // is output as usual, so the error is not reported (and the
+                // previous picture is still returned). Errors that leave no
+                // picture, such as a broken slice header starting a new
+                // one, are.
                 match self.decode_slice(nal) {
                     Ok(()) => {}
                     Err(_e) if self.pending.is_some() => {}
-                    Err(_e) if had_pending => {
-                        // decode_slice consumed self.pending but failed before
-                        // reassembling it. Restore the backup so already-decoded
-                        // MBs from earlier slices are preserved.
-                        self.pending = pending_backup;
-                    }
                     Err(e) => return Err(e),
                 }
 
@@ -394,9 +381,16 @@ impl Decoder {
     fn decode_slice(&mut self, nal: &NalUnit) -> Result<(), DecodeError> {
         let plan = prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal)?;
         let pending = self.pending.take();
-        let ps = run_slice(&plan, pending, None)?;
-        self.pending = Some(ps);
-        Ok(())
+        match run_slice(&plan, pending, None) {
+            Ok(ps) => {
+                self.pending = Some(ps);
+                Ok(())
+            }
+            Err(failure) => {
+                self.pending = Some(*failure.state);
+                Err(failure.error)
+            }
+        }
     }
 }
 
@@ -854,11 +848,19 @@ pub(crate) fn prepare_slice(
 /// slice of the same picture) and decodes all macroblocks of the slice.
 /// Returns the updated state; deblocking and DPB insertion happen when the
 /// picture is finalized.
+/// A slice that failed in its macroblock layer, with the picture as
+/// decoded so far (the macroblocks before the error are kept, as FFmpeg
+/// keeps them).
+pub(crate) struct SliceFailure {
+    pub(crate) error: DecodeError,
+    pub(crate) state: Box<PictureState>,
+}
+
 pub(crate) fn run_slice(
     plan: &SlicePlan,
     pending: Option<PictureState>,
     sync: Option<&mut RowSync>,
-) -> Result<PictureState, DecodeError> {
+) -> Result<PictureState, SliceFailure> {
     // The slice decoder is compiled once per sample type
     if plan.sps.bit_depth_luma_minus8 == 2 {
         run_slice_px::<u16>(plan, pending, sync)
@@ -872,7 +874,7 @@ fn run_slice_px<P: Pixel>(
     plan: &SlicePlan,
     mut pending: Option<PictureState>,
     mut sync: Option<&mut RowSync>,
-) -> Result<PictureState, DecodeError> {
+) -> Result<PictureState, SliceFailure> {
     // Covers everything before the MB loop: PictureState allocation and
     // entropy decoder init.
     #[cfg(feature = "profile")]
@@ -1163,9 +1165,6 @@ fn run_slice_px<P: Pixel>(
     } else {
         header.first_mb_in_slice as usize
     };
-    if mb_idx >= total_mbs {
-        return Err(DecodeError::InvalidSyntax("first_mb_in_slice out of range"));
-    }
     #[cfg(feature = "profile")]
     drop(setup_timer);
     #[cfg(feature = "profile")]
@@ -1175,200 +1174,211 @@ fn run_slice_px<P: Pixel>(
     let mut fin_from = mb_idx;
     let slice_first_mb = mb_idx;
     let unit_len = deblock_unit_len(mb_width as usize, mbaff);
-    while mb_idx < total_mbs {
-        // Frame threading: deblock and publish rows as they become final.
-        if let Some(sync) = sync.as_mut() {
-            let ready = sync.ready_mb(mb_idx, unit_len);
-            if ready >= (sync.next_unit + 2) * unit_len {
-                if ready > fin_from {
-                    make_ctx!().finalize_mb_info_range(fin_from, ready, &params);
-                    fin_from = ready;
+    // The MB loop, as a closure so that an error in it still reaches the
+    // finalization below: the MBs decoded before it are kept.
+    let mut decode_mbs = || -> Result<(), DecodeError> {
+        if mb_idx >= total_mbs {
+            return Err(DecodeError::InvalidSyntax("first_mb_in_slice out of range"));
+        }
+        while mb_idx < total_mbs {
+            // Frame threading: deblock and publish rows as they become final.
+            if let Some(sync) = sync.as_mut() {
+                let ready = sync.ready_mb(mb_idx, unit_len);
+                if ready >= (sync.next_unit + 2) * unit_len {
+                    if ready > fin_from {
+                        make_ctx!().finalize_mb_info_range(fin_from, ready, &params);
+                        fin_from = ready;
+                    }
+                    sync.advance(
+                        ready,
+                        &mut frame,
+                        &mb_info,
+                        mb_width as usize,
+                        deblock::Interlace {
+                            mbaff_field: mbaff.then_some(&_mb_field_decoding[..]),
+                            field_pic: header.field_pic_flag,
+                        },
+                        &mb_slice_id,
+                        &slice_deblock,
+                        ps_chroma_qp_offset,
+                        ps_second_chroma_qp_offset,
+                    );
                 }
-                sync.advance(
-                    ready,
-                    &mut frame,
-                    &mb_info,
-                    mb_width as usize,
-                    deblock::Interlace {
-                        mbaff_field: mbaff.then_some(&_mb_field_decoding[..]),
-                        field_pic: header.field_pic_flag,
-                    },
-                    &mb_slice_id,
-                    &slice_deblock,
-                    ps_chroma_qp_offset,
-                    ps_second_chroma_qp_offset,
-                );
             }
-        }
-        // CAVLC end-of-slice: check before reading any new syntax elements.
-        // Skip this check when counting down a skip run (no reads needed).
-        if !use_cabac && mb_skip_run <= 0 && !reader.more_rbsp_data() {
-            break;
-        }
+            // CAVLC end-of-slice: check before reading any new syntax elements.
+            // Skip this check when counting down a skip run (no reads needed).
+            if !use_cabac && mb_skip_run <= 0 && !reader.more_rbsp_data() {
+                break;
+            }
 
-        // Stamp this MB with the current slice ID for boundary detection
-        mb_slice_id[mb_idx] = this_slice_id;
-        // MBAFF: a pair's mb_field_decoding_flag defaults to the inferred
-        // value (spec 7.4.4: left pair in the same slice, else the pair
-        // above, else frame). It is used as is when neither MB of the pair
-        // carries the flag, and for context derivation until it is decoded.
-        if mbaff && mb_idx.is_multiple_of(2) {
-            let pair = mb_idx / 2;
-            let mbw = mb_width as usize;
-            _mb_field_decoding[pair] =
-                if !pair.is_multiple_of(mbw) && mb_slice_id[mb_idx - 2] == this_slice_id {
-                    _mb_field_decoding[pair - 1]
-                } else if pair >= mbw && mb_slice_id[mb_idx - 2 * mbw] == this_slice_id {
-                    _mb_field_decoding[pair - mbw]
-                } else {
-                    false
-                };
-        }
-        // Compute pixel position
-        let (mb_x, mb_y) = if mbaff {
-            let pair_addr = mb_idx / 2;
-            let pair_col = pair_addr % mb_width as usize;
-            let pair_row = pair_addr / mb_width as usize;
-            let x = pair_col * 16;
-            let y = pair_row * 32 + (mb_idx % 2) * 16;
-            (x, y)
-        } else {
-            (
-                (mb_idx % mb_width as usize) * 16,
-                (mb_idx / mb_width as usize) * 16,
-            )
-        };
+            // Stamp this MB with the current slice ID for boundary detection
+            mb_slice_id[mb_idx] = this_slice_id;
+            // MBAFF: a pair's mb_field_decoding_flag defaults to the inferred
+            // value (spec 7.4.4: left pair in the same slice, else the pair
+            // above, else frame). It is used as is when neither MB of the pair
+            // carries the flag, and for context derivation until it is decoded.
+            if mbaff && mb_idx.is_multiple_of(2) {
+                let pair = mb_idx / 2;
+                let mbw = mb_width as usize;
+                _mb_field_decoding[pair] =
+                    if !pair.is_multiple_of(mbw) && mb_slice_id[mb_idx - 2] == this_slice_id {
+                        _mb_field_decoding[pair - 1]
+                    } else if pair >= mbw && mb_slice_id[mb_idx - 2 * mbw] == this_slice_id {
+                        _mb_field_decoding[pair - mbw]
+                    } else {
+                        false
+                    };
+            }
+            // Compute pixel position
+            let (mb_x, mb_y) = if mbaff {
+                let pair_addr = mb_idx / 2;
+                let pair_col = pair_addr % mb_width as usize;
+                let pair_row = pair_addr / mb_width as usize;
+                let x = pair_col * 16;
+                let y = pair_row * 32 + (mb_idx % 2) * 16;
+                (x, y)
+            } else {
+                (
+                    (mb_idx % mb_width as usize) * 16,
+                    (mb_idx / mb_width as usize) * 16,
+                )
+            };
 
-        // CABAC decode path
-        if use_cabac {
-            let cr = cabac_reader.as_mut().unwrap();
-            let st = &mut cabac_state;
+            // CABAC decode path
+            if use_cabac {
+                let cr = cabac_reader.as_mut().unwrap();
+                let st = &mut cabac_state;
 
-            // MBAFF: end_of_slice_flag and mb_field_decoding_flag are both
-            // handled inside decode_cabac_mb (contexts 70-72 for field flag,
-            // with MBAFF-adjusted first_mb comparison for terminate).
+                // MBAFF: end_of_slice_flag and mb_field_decoding_flag are both
+                // handled inside decode_cabac_mb (contexts 70-72 for field flag,
+                // with MBAFF-adjusted first_mb comparison for terminate).
+                {
+                    #[cfg(feature = "profile")]
+                    let _profile_timer =
+                        crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
+                    let mut ctx = make_ctx!();
+                    match ctx.decode_cabac_mb(cr, st, rbsp, mb_idx, mb_x, mb_y, &params)? {
+                        CabacMbResult::EndOfSlice => break,
+                        CabacMbResult::Decoded => {}
+                    }
+                    prev_mb_qp = ctx.prev_mb_qp;
+                    last_qp_delta_nonzero = ctx.last_qp_delta_nonzero;
+                }
+                if cr.overread() {
+                    return Err(DecodeError::InvalidSyntax(
+                        "CABAC read past the end of the slice data",
+                    ));
+                }
+                if mbaff && mb_idx % 2 != 0 {
+                    let term = cr.get_cabac_terminate();
+                    if term != 0 {
+                        mb_idx += 1;
+                        break;
+                    }
+                }
+
+                mb_idx += 1;
+                continue;
+            }
+
+            // P/B-slice skip run handling
+            if is_p_slice || is_b_slice {
+                if mb_skip_run < 0 {
+                    // A run longer than the picture is damage (FFmpeg rejects
+                    // it too); the cast below would also wrap past i32::MAX
+                    let run = reader.read_ue()?;
+                    if run as usize > total_mbs {
+                        return Err(DecodeError::InvalidSyntax("mb_skip_run out of range"));
+                    }
+                    mb_skip_run = run as i32;
+                }
+                if mb_skip_run > 0 {
+                    mb_skip_run -= 1;
+                    mb_skip[mb_idx] = true; // Mark as skipped for MBAFF field flag inference
+                                            // MBAFF: when a run ends on a skipped top MB, the bottom MB is
+                                            // coded and its mb_field_decoding_flag (the next bit) applies
+                                            // to the whole pair, so read it before decoding this MB.
+                    if mbaff && mb_idx.is_multiple_of(2) && mb_skip_run == 0 {
+                        _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
+                    }
+                    // Set layout for skip MBs (field_flag already known)
+                    {
+                        let mut ctx = make_ctx!();
+                        ctx.set_mb_layout(mb_idx, mb_x, mb_y);
+                        mb_ly_stride = ctx.ly_stride;
+                        mb_ly_offset = ctx.ly_offset;
+                        mb_lc_stride = ctx.lc_stride;
+                        mb_lc_offset = ctx.lc_offset;
+                    }
+                    if is_p_slice {
+                        // P_Skip: MV = median predictor, ref_idx = 0, no residual
+                        #[cfg(feature = "profile")]
+                        let _profile_timer =
+                            crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
+                        make_ctx!().decode_p_skip_mb(mb_idx, mb_x, mb_y, &params);
+                    } else {
+                        // B_Skip: spatial/temporal direct MV + MC, no residual
+                        #[cfg(feature = "profile")]
+                        let _profile_timer =
+                            crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
+                        make_ctx!().decode_b_skip_mb(mb_idx, mb_x, mb_y, &params);
+                    }
+                    mb_info[mb_idx] = MbInfo {
+                        mb_type: MbType::Inter,
+                        qp_y: prev_mb_qp,
+                        ..Default::default()
+                    };
+                    mb_idx += 1;
+                    continue;
+                }
+                // mb_skip_run == 0: parse the next MB normally
+                mb_skip_run = -1; // reset for next iteration
+
+                // MBAFF: read mb_field_decoding_flag for this pair
+                // (spec 7.3.4: read before first non-skipped MB of pair)
+                if mbaff {
+                    // A bottom MB after a skipped top MB had its flag read with
+                    // the top MB (above), so only top MBs read it here.
+                    if mb_idx.is_multiple_of(2) {
+                        _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
+                    }
+                }
+            }
+
+            // MBAFF I-slice: read mb_field_decoding_flag before MB decode
+            if mbaff && !(is_p_slice || is_b_slice) {
+                let is_top = mb_idx % 2 == 0;
+                if is_top {
+                    _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
+                }
+            }
+
             {
                 #[cfg(feature = "profile")]
                 let _profile_timer =
                     crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
                 let mut ctx = make_ctx!();
-                match ctx.decode_cabac_mb(cr, st, rbsp, mb_idx, mb_x, mb_y, &params)? {
-                    CabacMbResult::EndOfSlice => break,
-                    CabacMbResult::Decoded => {}
-                }
+                ctx.set_mb_layout(mb_idx, mb_x, mb_y);
+                ctx.decode_cavlc_mb(&mut reader, mb_idx, mb_x, mb_y, &params)?;
                 prev_mb_qp = ctx.prev_mb_qp;
                 last_qp_delta_nonzero = ctx.last_qp_delta_nonzero;
             }
-            if cr.overread() {
-                return Err(DecodeError::InvalidSyntax(
-                    "CABAC read past the end of the slice data",
-                ));
-            }
-            if mbaff && mb_idx % 2 != 0 {
-                let term = cr.get_cabac_terminate();
-                if term != 0 {
-                    mb_idx += 1;
-                    break;
-                }
-            }
-
             mb_idx += 1;
-            continue;
-        }
 
-        // P/B-slice skip run handling
-        if is_p_slice || is_b_slice {
-            if mb_skip_run < 0 {
-                // A run longer than the picture is damage (FFmpeg rejects
-                // it too); the cast below would also wrap past i32::MAX
-                let run = reader.read_ue()?;
-                if run as usize > total_mbs {
-                    return Err(DecodeError::InvalidSyntax("mb_skip_run out of range"));
-                }
-                mb_skip_run = run as i32;
-            }
-            if mb_skip_run > 0 {
-                mb_skip_run -= 1;
-                mb_skip[mb_idx] = true; // Mark as skipped for MBAFF field flag inference
-                                        // MBAFF: when a run ends on a skipped top MB, the bottom MB is
-                                        // coded and its mb_field_decoding_flag (the next bit) applies
-                                        // to the whole pair, so read it before decoding this MB.
-                if mbaff && mb_idx.is_multiple_of(2) && mb_skip_run == 0 {
-                    _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
-                }
-                // Set layout for skip MBs (field_flag already known)
-                {
-                    let mut ctx = make_ctx!();
-                    ctx.set_mb_layout(mb_idx, mb_x, mb_y);
-                    mb_ly_stride = ctx.ly_stride;
-                    mb_ly_offset = ctx.ly_offset;
-                    mb_lc_stride = ctx.lc_stride;
-                    mb_lc_offset = ctx.lc_offset;
-                }
-                if is_p_slice {
-                    // P_Skip: MV = median predictor, ref_idx = 0, no residual
-                    #[cfg(feature = "profile")]
-                    let _profile_timer =
-                        crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
-                    make_ctx!().decode_p_skip_mb(mb_idx, mb_x, mb_y, &params);
-                } else {
-                    // B_Skip: spatial/temporal direct MV + MC, no residual
-                    #[cfg(feature = "profile")]
-                    let _profile_timer =
-                        crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
-                    make_ctx!().decode_b_skip_mb(mb_idx, mb_x, mb_y, &params);
-                }
-                mb_info[mb_idx] = MbInfo {
-                    mb_type: MbType::Inter,
-                    qp_y: prev_mb_qp,
-                    ..Default::default()
-                };
-                mb_idx += 1;
-                continue;
-            }
-            // mb_skip_run == 0: parse the next MB normally
-            mb_skip_run = -1; // reset for next iteration
-
-            // MBAFF: read mb_field_decoding_flag for this pair
-            // (spec 7.3.4: read before first non-skipped MB of pair)
-            if mbaff {
-                // A bottom MB after a skipped top MB had its flag read with
-                // the top MB (above), so only top MBs read it here.
-                if mb_idx.is_multiple_of(2) {
-                    _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
-                }
+            // CAVLC end-of-slice: spec says "while (more_rbsp_data())"
+            // after each MB. For single-slice, this naturally ends at
+            // total_mbs. For multi-slice, it stops at each slice boundary.
+            if !use_cabac && !reader.more_rbsp_data() {
+                break;
             }
         }
-
-        // MBAFF I-slice: read mb_field_decoding_flag before MB decode
-        if mbaff && !(is_p_slice || is_b_slice) {
-            let is_top = mb_idx % 2 == 0;
-            if is_top {
-                _mb_field_decoding[mb_idx / 2] = reader.read_bit()? != 0;
-            }
-        }
-
-        {
-            #[cfg(feature = "profile")]
-            let _profile_timer = crate::profile::PhaseTimer::start(crate::profile::Phase::MbDecode);
-            let mut ctx = make_ctx!();
-            ctx.set_mb_layout(mb_idx, mb_x, mb_y);
-            ctx.decode_cavlc_mb(&mut reader, mb_idx, mb_x, mb_y, &params)?;
-            prev_mb_qp = ctx.prev_mb_qp;
-            last_qp_delta_nonzero = ctx.last_qp_delta_nonzero;
-        }
-        mb_idx += 1;
-
-        // CAVLC end-of-slice: spec says "while (more_rbsp_data())"
-        // after each MB. For single-slice, this naturally ends at
-        // total_mbs. For multi-slice, it stops at each slice boundary.
-        if !use_cabac && !reader.more_rbsp_data() {
-            break;
-        }
-    }
+        Ok(())
+    };
+    let result = decode_mbs();
 
     // Post-loop: fill deblock info (for the MBs not already done by the
-    // row hook) and the ref POC table.
+    // row hook) and the ref POC table. After an error, `mb_idx` is the MB
+    // that failed, which is left as far as it got.
     let end_mb = mb_idx.min(total_mbs);
     #[cfg(feature = "profile")]
     drop(loop_timer);
@@ -1400,7 +1410,7 @@ fn run_slice_px<P: Pixel>(
 
     // Store state back into pending PictureState.
     // Deblocking and DPB insertion happen in finalize_pending().
-    Ok(PictureState {
+    let state = PictureState {
         frame,
         frame_num: header.frame_num,
         poc: current_poc,
@@ -1448,7 +1458,14 @@ fn run_slice_px<P: Pixel>(
         max_frame_num,
         crop_x,
         crop_y,
-    })
+    };
+    match result {
+        Ok(()) => Ok(state),
+        Err(error) => Err(SliceFailure {
+            error,
+            state: Box::new(state),
+        }),
+    }
 }
 
 /// Apply the in-loop deblocking filter to a fully decoded picture.
@@ -3769,6 +3786,12 @@ mod tests {
             let _ = decoder.decode_nal(nal);
         }
         let _ = decoder.flush();
+        // OrderedDecoder adds the reorder buffer and per-picture metadata
+        let mut ordered = OrderedDecoder::new();
+        for nal in &nals {
+            let _ = ordered.decode_nal(nal);
+        }
+        let _ = ordered.flush();
     }
 
     /// Decode an AVCC fuzz regression file. The first byte selects the
@@ -4153,8 +4176,10 @@ mod tests {
                 rbsp: alloc::borrow::Cow::Borrowed(&nal.rbsp[..nal.rbsp.len() / 8]),
                 ..nal
             };
+            // decode_nal conceals the error (the MBs before it are kept),
+            // so check the slice decode itself
             assert!(matches!(
-                decoder.decode_nal(&truncated),
+                decoder.decode_slice(&truncated),
                 Err(DecodeError::InvalidSyntax(
                     "CABAC read past the end of the slice data"
                 ))
@@ -4201,6 +4226,14 @@ mod tests {
     #[test]
     fn test_fuzz_regression_field_mc_edge_copy_slow() {
         fuzz_decode_avcc("decode_avcc_field_mc_edge_copy_slow.bin");
+    }
+
+    /// A picture whose first slice failed in its macroblock layer is now
+    /// kept, but decode_nal reported the error, so OrderedDecoder never
+    /// attached its metadata and panicked when outputting it.
+    #[test]
+    fn test_fuzz_regression_ordered_failed_first_slice_meta() {
+        fuzz_decode_annex_b("ordered_failed_first_slice_meta.h264");
     }
 
     /// MBAFF CAVLC test (64x64, 6-frame, interlaced, CAVLC, frame-coded pairs)
