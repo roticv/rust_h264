@@ -956,7 +956,7 @@ fn run_slice_px<P: Pixel>(
             mb_is_direct: vec![false; total_mbs],
             blk_is_direct: vec![false; total_mbs * 16],
             is_i16x16: vec![false; total_mbs],
-            mb_slice_id: vec![0u16; total_mbs],
+            mb_slice_id: vec![deblock::MB_NOT_DECODED; total_mbs],
             current_slice_id: 0,
             prev_mb_qp: slice_qp,
             last_qp_delta_nonzero: false,
@@ -1031,9 +1031,12 @@ fn run_slice_px<P: Pixel>(
         crop_y,
     } = ps;
 
-    // Increment slice ID for continuation slices so boundary checks work
+    // Increment slice ID for continuation slices so boundary checks work.
+    // Past 65534 slices in one picture (only possible above 4K with tiny
+    // slices) the last ID is shared rather than wrapping or reaching the
+    // not-decoded marker.
     if is_continuation {
-        current_slice_id += 1;
+        current_slice_id = (current_slice_id + 1).min(deblock::MB_NOT_DECODED - 1);
     }
     let this_slice_id = current_slice_id;
 

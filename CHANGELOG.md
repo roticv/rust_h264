@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first slice). The picture is output as usual, so `Decoder::decode_nal`
   no longer reports such an error, and no longer drops the previous picture
   when a new picture's first slice fails. Header errors are still reported.
+- **Macroblocks no slice decoded are no longer deblocked**: they kept the
+  default macroblock data (intra, slice 0), so the filter ran at full
+  strength over them; a damaged stream with a few bytes per huge picture
+  took seconds to deblock empty pictures. As in FFmpeg, only decoded
+  macroblocks are filtered, and undecoded ones are unavailable as neighbours.
+  A picture with more than 65534 slices no longer overflows the slice
+  counter.
 - **Intra 4x4/8x8 mode prediction no longer builds a picture-sized table
   per macroblock**: every I4x4 and I8x8 macroblock allocated and filled one
   flag per macroblock of the picture to look up two neighbours, so an intra

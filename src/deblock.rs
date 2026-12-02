@@ -8,6 +8,11 @@ use crate::decoder::Frame;
 use crate::pixel::Pixel;
 use crate::slice::SliceHeader;
 
+/// `mb_slice_id` of a macroblock no slice has decoded (a damaged or missing
+/// slice). Such MBs are not filtered, and neither are their edges with
+/// decoded neighbours, as in FFmpeg, which filters only the MBs it decodes.
+pub(crate) const MB_NOT_DECODED: u16 = u16::MAX;
+
 /// Macroblock type for boundary strength derivation.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum MbType {
@@ -286,6 +291,9 @@ fn filter_frame_inner_px<P: Pixel>(
 
         // This MB's edges are filtered as its own slice's header says
         let slice_id = mb_slice_id.get(mb_idx).copied().unwrap_or(0);
+        if slice_id == MB_NOT_DECODED {
+            continue;
+        }
         let slice = slices
             .get(usize::from(slice_id))
             .or(slices.last())
@@ -296,10 +304,12 @@ fn filter_frame_inner_px<P: Pixel>(
         }
         let filter_offset_a = slice.slice_alpha_c0_offset_div2.wrapping_mul(2);
         let filter_offset_b = slice.slice_beta_offset_div2.wrapping_mul(2);
-        // With 2, edges shared with an MB of another slice aren't filtered
+        // With 2, edges shared with an MB of another slice aren't filtered,
+        // and edges with an MB no slice decoded never are
         let other_slice = |neighbour: usize| {
-            slice.disable_deblocking_filter_idc == 2
-                && mb_slice_id.get(neighbour).copied().unwrap_or(slice_id) != slice_id
+            let n_slice = mb_slice_id.get(neighbour).copied().unwrap_or(slice_id);
+            n_slice == MB_NOT_DECODED
+                || (slice.disable_deblocking_filter_idc == 2 && n_slice != slice_id)
         };
 
         // -- Vertical edges (left to right) --
@@ -784,6 +794,9 @@ fn filter_mb_mbaff<P: Pixel>(
     let g = MbGeom::mbaff(m, mb_width, field, sy);
     let q = &mb_info[m];
     let slice_id = mb_slice_id.get(m).copied().unwrap_or(0);
+    if slice_id == MB_NOT_DECODED {
+        return;
+    }
     let slice = slices
         .get(usize::from(slice_id))
         .or(slices.last())
@@ -795,14 +808,16 @@ fn filter_mb_mbaff<P: Pixel>(
     let off_a = slice.slice_alpha_c0_offset_div2.wrapping_mul(2);
     let off_b = slice.slice_beta_offset_div2.wrapping_mul(2);
     let other_slice = |n: usize| {
-        slice.disable_deblocking_filter_idc == 2
-            && mb_slice_id.get(n).copied().unwrap_or(slice_id) != slice_id
+        let n_slice = mb_slice_id.get(n).copied().unwrap_or(slice_id);
+        n_slice == MB_NOT_DECODED
+            || (slice.disable_deblocking_filter_idc == 2 && n_slice != slice_id)
     };
     let mvy_limit = if field { 2 } else { 4 };
     let pair_field = |mb: usize| mb_field.get(mb / 2).copied().unwrap_or(false);
 
     // -- Left MB edge --
-    if col > 0 && !other_slice((pair - 1) * 2) {
+    // (a pair's MBs share a slice, unless the bottom one was never decoded)
+    if col > 0 && !other_slice((pair - 1) * 2) && !other_slice((pair - 1) * 2 + 1) {
         let lp = pair - 1;
         if pair_field(lp * 2) == field {
             let p = &mb_info[lp * 2 + bottom as usize];
@@ -1944,6 +1959,21 @@ mod tests {
         // ...and not when it says not to, whatever the first slice says
         let left_alone = deblock([0, 1], &[FILTER, OFF], 0, 0);
         assert_eq!(left_alone.y, unfiltered.y);
+    }
+
+    #[test]
+    fn test_mbs_no_slice_decoded_are_not_filtered() {
+        // The only step is on the edge between the MBs, filtered in one slice
+        let unfiltered = two_mb_steps();
+        assert_ne!(deblock([0, 0], &[FILTER], 0, 0).y, unfiltered.y);
+        // Not when the right-hand MB, whose edge it is, was never decoded...
+        let right_missing = deblock([0, MB_NOT_DECODED], &[FILTER], 0, 0);
+        assert_eq!(right_missing.y, unfiltered.y);
+        assert_eq!(right_missing.u, unfiltered.u);
+        // ...nor when its neighbour across the edge was never decoded
+        let left_missing = deblock([MB_NOT_DECODED, 0], &[FILTER], 0, 0);
+        assert_eq!(left_missing.y, unfiltered.y);
+        assert_eq!(left_missing.u, unfiltered.u);
     }
 
     #[test]

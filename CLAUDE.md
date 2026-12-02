@@ -223,7 +223,7 @@ Baseline, Main, High, High 10 and High 4:2:2 profile 8- and 10-bit 4:2:0, 4:2:2 
   prediction in all code paths (CABAC I-slice, CABAC intra-in-P/B, CAVLC I-slice,
   CAVLC intra-in-P/B)
 - CAVLC `compute_nc` checks slice boundaries for cross-MB nC derivation
-- Slice error recovery: a slice that fails in its macroblock layer keeps the MBs decoded before the error (`run_slice` returns them in `SliceFailure`, as FFmpeg keeps them), and the picture is output; `Decoder::decode_nal` reports only errors that leave no picture. No per-slice copy of `PictureState`, so many-slice pictures cost no more than one slice
+- Slice error recovery: a slice that fails in its macroblock layer keeps the MBs decoded before the error (`run_slice` returns them in `SliceFailure`, as FFmpeg keeps them), and the picture is output; `Decoder::decode_nal` reports only errors that leave no picture. MBs no slice decoded keep `mb_slice_id` `MB_NOT_DECODED`: they are unavailable as neighbours and are not deblocked, as FFmpeg filters only the MBs it decodes. No per-slice copy of `PictureState`, so many-slice pictures cost no more than one slice
 
 **MBAFF (Macroblock-Adaptive Frame-Field)** (`src/decoder.rs`, `src/mv_pred.rs`, `src/neighbor.rs`, `src/deblock.rs`, `src/inter_pred.rs`)
 - Slice header: `field_pic_flag`, `bottom_field_flag`, `mbaff_frame_flag` parsing
@@ -279,7 +279,7 @@ Baseline, Main, High, High 10 and High 4:2:2 profile 8- and 10-bit 4:2:0, 4:2:2 
   CAVLC, CABAC, MBAFF, monochrome, cropped low QP; SHA-256 of FFmpeg's `yuv4xxp10le`)
 - `testdata/unsupported_*.h264`: one tiny stream per rejected format
 - `testdata/fuzz_regressions/`: crash inputs replayed to check they don't panic
-- `fuzz/`: cargo-fuzz targets (run daily in CI with a cached corpus; the whole-stream targets skip SPSs above 1080p, `fuzz/common/limits.rs`); `decode_slice_data` and `decode_threaded` damage only the slice NALs of 22 small test streams (`fuzz/common/slice_mutation.rs`) so the macroblock layer is reached behind valid headers
+- `fuzz/`: cargo-fuzz targets (run daily in CI with a cached corpus); `decode_slice_data` and `decode_threaded` damage only the slice NALs of 22 small test streams (`fuzz/common/slice_mutation.rs`) so the macroblock layer is reached behind valid headers
 - Frame threading: every test stream decoded serially and at 1, 2 and 4 threads must match
 - Ignored (slow) tests over the bench corpus: golden digests per SIMD backend, and
   threaded vs serial

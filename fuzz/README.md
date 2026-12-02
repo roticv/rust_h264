@@ -32,11 +32,6 @@ those valid: their first input byte picks one of the base streams listed in
 pictures, I_PCM, weighted prediction, long-term references, 10-bit, 4:2:2,
 monochrome), and each following 4-byte group is one edit to one of its slices.
 
-`decode_annex_b` and `decode_avcc` skip SPSs for pictures larger than 1080p
-(`common/limits.rs`, like FFmpeg's `max_pixels`): a few bytes can otherwise
-make the decoder deblock several 16384-sample-wide pictures, which exceeds
-the timeout in the instrumented build without being a bug.
-
 ## Running
 
 From the repo root:
