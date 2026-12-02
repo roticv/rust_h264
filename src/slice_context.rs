@@ -1166,20 +1166,6 @@ impl<P: Pixel> SliceContext<'_, P> {
         (left_cbp, top_cbp, left_cbp_c, top_cbp_c)
     }
 
-    /// Compute intra chroma prediction for both U and V planes.
-    ///
-    /// Gathers neighbor samples (respecting slice boundaries), calls `predict_chroma_8x8`
-    /// for each plane, and returns the two 64-byte prediction buffers.
-    /// Compute I16x16 luma prediction and add residual to the frame.
-    ///
-    /// Gathers neighbor samples (respecting slice boundaries), calls `predict_intra_16x16`,
-    /// adds the 16x16 residual, clamps, and writes to `frame.y`.
-    /// Predict and reconstruct a single I4x4 luma block.
-    ///
-    /// Gathers above/left/above-left neighbor samples (respecting slice boundaries
-    /// and above-right availability per spec 6.4.12), calls `predict_intra_4x4`,
-    /// adds residual, clamps, and writes to `frame.y`.
-    #[allow(clippy::too_many_arguments)]
     /// Predict and reconstruct a single I8x8 luma block (8x8 transform).
     ///
     /// Similar to I4x4 but operates on 8x8 blocks with 16-sample above buffer
@@ -1286,6 +1272,11 @@ impl<P: Pixel> SliceContext<'_, P> {
         );
     }
 
+    /// Predict and reconstruct a single I4x4 luma block.
+    ///
+    /// Gathers above/left/above-left neighbor samples (respecting slice boundaries
+    /// and above-right availability per spec 6.4.12), calls `predict_intra_4x4`,
+    /// adds residual, clamps, and writes to `frame.y`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_luma_4x4_block(
         &mut self,
