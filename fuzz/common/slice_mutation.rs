@@ -62,18 +62,19 @@ pub fn mutated_nals(data: &[u8]) -> Vec<NalUnit<'static>> {
     if slices.is_empty() {
         return nals;
     }
-    for edit in edits.chunks_exact(4) {
-        let nal = &mut nals[slices[(edit[0] & 0x7f) as usize % slices.len()]];
+    let (edits, _) = edits.as_chunks::<4>();
+    for &[op, offset_lo, offset_hi, xor] in edits {
+        let nal = &mut nals[slices[(op & 0x7f) as usize % slices.len()]];
         let len = nal.rbsp.len();
         if len == 0 {
             continue;
         }
-        let offset = u16::from_le_bytes([edit[1], edit[2]]) as usize % len;
+        let offset = u16::from_le_bytes([offset_lo, offset_hi]) as usize % len;
         let rbsp = nal.rbsp.to_mut();
-        if edit[0] & 0x80 != 0 {
+        if op & 0x80 != 0 {
             rbsp.truncate(offset);
         } else {
-            rbsp[offset] ^= edit[3];
+            rbsp[offset] ^= xor;
         }
     }
     nals
