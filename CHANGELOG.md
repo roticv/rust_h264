@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **Intra 4x4/8x8 mode prediction no longer builds a picture-sized table
+  per macroblock**: every I4x4 and I8x8 macroblock allocated and filled one
+  flag per macroblock of the picture to look up two neighbours, so an intra
+  picture cost time quadratic in its size. The neighbours are now checked
+  directly; output is unchanged and the bench streams allocate 2-6x less.
 - **8-bit field-coded motion compensation at the picture edge no longer
   copies the whole reference field per block**: for a field macroblock or
   field picture whose block reached past the edge, the field's lines were

@@ -5,7 +5,6 @@
 //! from `decode_slice` enables splitting MB decode logic into methods.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::decoder::Frame;
 
@@ -555,19 +554,6 @@ impl<P: Pixel> SliceContext<'_, P> {
         n.is_some_and(|m| {
             self.mb_slice_id[m] == self.this_slice_id && self.is_intra_neighbor_avail(m, sp)
         })
-    }
-
-    /// Build per-MB intra availability array for predict_i4x4_mode.
-    /// When constrained_intra_pred_flag is off or in I-slices, all MBs are available.
-    pub(crate) fn intra_avail_map(&self, sp: &SliceParams) -> Vec<bool> {
-        if !sp.constrained_intra_pred_flag || !(sp.is_p_slice || sp.is_b_slice) {
-            vec![true; self.mb_info.len()]
-        } else {
-            self.mb_info
-                .iter()
-                .map(|info| info.mb_type == MbType::Intra || info.mb_type == MbType::Ipcm)
-                .collect()
-        }
     }
 
     /// Decode a P-slice skip macroblock: median MV prediction, MC, no residual.

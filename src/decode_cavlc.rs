@@ -1433,8 +1433,6 @@ impl<P: Pixel> SliceContext<'_, P> {
             // Deblocking skips the internal 4x4 edges of 8x8-transform MBs
             self.mb_is_8x8dct[mb_idx] = use_8x8_intra;
 
-            let intra_avail = self.intra_avail_map(sp);
-
             // Parse prediction modes: 4 for I8x8, 16 for I4x4
             let num_modes = if use_8x8_intra { 4 } else { 16 };
             let mut pred_modes = [2u8; 16];
@@ -1448,7 +1446,7 @@ impl<P: Pixel> SliceContext<'_, P> {
                     blk,
                     self.mb_slice_id,
                     self.this_slice_id,
-                    &intra_avail,
+                    &|n| self.is_intra_neighbor_avail(n, sp),
                     self.mbaff,
                     self.mb_field_decoding,
                 );
