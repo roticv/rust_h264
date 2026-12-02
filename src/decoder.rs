@@ -4195,6 +4195,14 @@ mod tests {
         fuzz_decode_avcc("decode_avcc_field_pair_size_mismatch.bin");
     }
 
+    /// Field-coded MC near the picture edge copied the whole reference
+    /// field for every block (inter_pred.rs luma_mc_stride), which took
+    /// seconds on a large interlaced picture; the field is now read in place.
+    #[test]
+    fn test_fuzz_regression_field_mc_edge_copy_slow() {
+        fuzz_decode_avcc("decode_avcc_field_mc_edge_copy_slow.bin");
+    }
+
     /// MBAFF CAVLC test (64x64, 6-frame, interlaced, CAVLC, frame-coded pairs)
     #[test]
     fn test_mbaff_cavlc() {

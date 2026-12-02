@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **8-bit field-coded motion compensation at the picture edge no longer
+  copies the whole reference field per block**: for a field macroblock or
+  field picture whose block reached past the edge, the field's lines were
+  copied into a new buffer on every call, which took seconds per picture at
+  large sizes (found as a timeout by the `decode_avcc` fuzz target). The
+  field is now read in place with its stride, as the 10-bit path already
+  did; output is unchanged.
 - **A damaged stream that switches SPS without an IDR no longer reads past
   a reference picture**: references kept from the old SPS stayed in the DPB,
   and two fields of different sizes were paired into a frame reference

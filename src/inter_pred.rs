@@ -12,6 +12,9 @@ struct LumaView<'a> {
     y: &'a [u8],
     width: u32,
     height: u32,
+    /// Bytes from one row to the next: the width, or twice it for a field
+    /// of a frame
+    stride: usize,
 }
 
 /// Fetch a luma sample from the reference picture with boundary clipping.
@@ -20,7 +23,7 @@ struct LumaView<'a> {
 fn ref_luma(pic: &LumaView<'_>, x: i32, y: i32) -> i32 {
     let cx = x.clamp(0, pic.width as i32 - 1) as usize;
     let cy = y.clamp(0, pic.height as i32 - 1) as usize;
-    pic.y[cy * pic.width as usize + cx] as i32
+    pic.y[cy * pic.stride + cx] as i32
 }
 
 /// Fetch a chroma sample with boundary clipping.
@@ -192,12 +195,15 @@ pub fn luma_mc_stride(
     // offsets; one more row of margin). Complete pictures return at once.
     let last_row = (y_int + bh + 4).clamp(0, (pic_h - 1).max(0)) as usize;
     ref_pic.wait_luma(ref_y_offset + (last_row + 1) * ref_stride);
+    // The reference as a picture of `pic_w` x `pic_h` with rows `stride`
+    // apart: the frame, or one field of it
     let view = LumaView {
-        y: ref_pic.luma(),
-        width: ref_pic.width,
-        height: ref_pic.height,
+        y: &ref_pic.luma()[ref_y_offset..],
+        width: pic_w as u32,
+        height: pic_h as u32,
+        stride,
     };
-    let ref_y = &view.y[ref_y_offset..];
+    let ref_y = view.y;
 
     // Determine margins needed for the filter type
     // Half-pel filters need 2 pixels before and 3 after the block
@@ -244,42 +250,9 @@ pub fn luma_mc_stride(
             frac_y,
             output,
         );
-    } else if ref_y_offset > 0 || stride != ref_pic.width as usize {
-        // Field-coded boundary fallback: extract field lines into a temporary
-        // DecodedPicture and use the standard interpolation on it.
-        // This copies the whole field, so it needs the whole picture.
-        ref_pic.wait_complete();
-        let full = ref_pic.luma();
-        let field_h = pic_h as usize;
-        let field_w = pic_w as usize;
-        let mut field_buf = vec![0u8; field_w * field_h];
-        for r in 0..field_h {
-            let src_off = ref_y_offset + r * stride;
-            let dst_off = r * field_w;
-            for c in 0..field_w {
-                if src_off + c < full.len() {
-                    field_buf[dst_off + c] = full[src_off + c];
-                }
-            }
-        }
-        let field_pic = LumaView {
-            y: &field_buf,
-            width: field_w as u32,
-            height: field_h as u32,
-        };
-        for row in 0..block_h {
-            for col in 0..block_w {
-                output[row * block_w + col] = luma_interp(
-                    &field_pic,
-                    x_int + col as i32,
-                    y_int + row as i32,
-                    frac_x,
-                    frac_y,
-                );
-            }
-        }
     } else {
-        // Boundary fallback: per-pixel with clamping
+        // Boundary fallback: per-pixel with clamping to the picture or
+        // field edge
         for row in 0..block_h {
             for col in 0..block_w {
                 output[row * block_w + col] = luma_interp(
