@@ -911,13 +911,34 @@ fn run_slice_px<P: Pixel>(
     // For continuation slices (first_mb > 0), reuse the pending state
     // so per-MB data from earlier slices is visible for MV prediction,
     // CABAC neighbor contexts, and deblocking.
+    let chroma_format = ChromaFormat::from_idc(sps.chroma_format_idc);
+    // A continuation slice must code the picture it continues: an SPS sent
+    // between its slices can change the size, sample format or structure
+    // while keeping the MB count, and the slice would then write past the
+    // picture's planes. Such a slice is rejected and the picture kept, as
+    // FFmpeg rejects a slice that changes these mid-picture.
+    let mismatched = pending.take_if(|ps| {
+        header.first_mb_in_slice > 0
+            && (ps.mb_width != mb_width
+                || ps.mb_height != mb_height
+                || ps.frame.chroma_format != chroma_format
+                || u32::from(ps.frame.bit_depth) != P::BIT_DEPTH
+                || ps.field_pic_flag != header.field_pic_flag
+                || ps.bottom_field_flag != header.bottom_field_flag
+                || ps.mbaff_frame_flag != header.mbaff_frame_flag)
+    });
+    if let Some(ps) = mismatched {
+        return Err(SliceFailure {
+            error: DecodeError::InvalidSyntax("slice does not match its picture's SPS"),
+            state: Box::new(ps),
+        });
+    }
     let is_continuation = header.first_mb_in_slice > 0
         && pending.is_some()
         && pending.as_ref().unwrap().mb_slice_id.len() == total_mbs;
     let ps = if is_continuation {
         pending.take().unwrap()
     } else {
-        let chroma_format = ChromaFormat::from_idc(sps.chroma_format_idc);
         let chroma_len =
             ((coded_width / 2) * (coded_height >> chroma_format.shift_y())) as usize * P::BYTES;
         PictureState {
@@ -4237,6 +4258,28 @@ mod tests {
     #[test]
     fn test_fuzz_regression_ordered_failed_first_slice_meta() {
         fuzz_decode_annex_b("ordered_failed_first_slice_meta.h264");
+    }
+
+    /// A new SPS between a picture's slices that keeps the size but makes
+    /// the samples 10-bit: the slice continuing the 8-bit picture wrote
+    /// 2-byte samples past its planes. It is now rejected and the picture
+    /// kept.
+    #[test]
+    fn test_fuzz_regression_continuation_slice_after_sps_change() {
+        fuzz_decode_annex_b("continuation_slice_after_sps_change.h264");
+        let path = format!(
+            "{}/testdata/fuzz_regressions/continuation_slice_after_sps_change.h264",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let data = std::fs::read(&path).unwrap();
+        let mut decoder = Decoder::new();
+        let mut frames = Vec::new();
+        for nal in &parse_annex_b(&data) {
+            frames.extend(decoder.decode_nal(nal).unwrap_or(None));
+        }
+        frames.extend(decoder.flush());
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (144, 16));
     }
 
     /// MBAFF CAVLC test (64x64, 6-frame, interlaced, CAVLC, frame-coded pairs)

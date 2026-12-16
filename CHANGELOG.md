@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **A slice continuing a picture under a different SPS no longer writes past
+  its planes**: an SPS sent between a picture's slices could change the bit
+  depth, chroma format, size or field structure while keeping the
+  macroblock count, and the next slice (first_mb_in_slice > 0) was decoded
+  into the picture as if nothing had changed, panicking with an
+  out-of-bounds index (found by fuzzing `decode_avcc`). Such a slice is now
+  rejected and the picture kept, as FFmpeg rejects it.
 - **Pictures with many slices no longer copy the whole picture per slice**:
   before every slice after the first, the decoder (and each `ThreadedDecoder`
   worker) cloned the picture's state to roll back to if the slice failed. At
