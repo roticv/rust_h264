@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into the picture as if nothing had changed, panicking with an
   out-of-bounds index (found by fuzzing `decode_avcc`). Such a slice is now
   rejected and the picture kept, as FFmpeg rejects it.
+- **`ThreadedDecoder` ignores such a slice the same way**: its coordinator
+  took the picture's frame_num, POC, nal_ref_idc, MMCO commands and
+  structure from the picture's last slice, even when the worker rejected
+  that slice, so on such a stream it could mark references differently from
+  `OrderedDecoder` and output other pictures. It now drops the slice when
+  planning it.
 - **Pictures with many slices no longer copy the whole picture per slice**:
   before every slice after the first, the decoder (and each `ThreadedDecoder`
   worker) cloned the picture's state to roll back to if the slice failed. At

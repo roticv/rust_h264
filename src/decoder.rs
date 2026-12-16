@@ -498,6 +498,52 @@ pub(crate) struct SlicePlan {
     pub(crate) crop_y: u32,
 }
 
+/// What a slice continuing a picture must share with it. An SPS sent between
+/// a picture's slices can change any of these while keeping the MB count; a
+/// slice that differs would write into planes laid out for another picture,
+/// so it is rejected and the picture kept, as FFmpeg rejects a slice that
+/// changes them mid-picture. `run_slice` checks it against the picture it
+/// continues and `ThreadedDecoder` against the picture's first slice, so
+/// both keep the same slices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PictureLayout {
+    mb_width: u32,
+    mb_height: u32,
+    chroma_format: ChromaFormat,
+    bit_depth: u8,
+    field_pic: bool,
+    bottom_field: bool,
+    mbaff: bool,
+}
+
+impl SlicePlan {
+    pub(crate) fn layout(&self) -> PictureLayout {
+        PictureLayout {
+            mb_width: self.mb_width,
+            mb_height: self.mb_height,
+            chroma_format: ChromaFormat::from_idc(self.sps.chroma_format_idc),
+            bit_depth: 8 + self.sps.bit_depth_luma_minus8 as u8,
+            field_pic: self.header.field_pic_flag,
+            bottom_field: self.header.bottom_field_flag,
+            mbaff: self.header.mbaff_frame_flag,
+        }
+    }
+}
+
+impl PictureState {
+    fn layout(&self) -> PictureLayout {
+        PictureLayout {
+            mb_width: self.mb_width,
+            mb_height: self.mb_height,
+            chroma_format: self.frame.chroma_format,
+            bit_depth: self.frame.bit_depth,
+            field_pic: self.field_pic_flag,
+            bottom_field: self.bottom_field_flag,
+            mbaff: self.mbaff_frame_flag,
+        }
+    }
+}
+
 /// Header-level half of slice decoding (see [`SlicePlan`]).
 /// True for a slice of a redundant coded picture (redundant_pic_cnt > 0),
 /// which is skipped as FFmpeg does: the primary picture carries the same
@@ -912,21 +958,9 @@ fn run_slice_px<P: Pixel>(
     // so per-MB data from earlier slices is visible for MV prediction,
     // CABAC neighbor contexts, and deblocking.
     let chroma_format = ChromaFormat::from_idc(sps.chroma_format_idc);
-    // A continuation slice must code the picture it continues: an SPS sent
-    // between its slices can change the size, sample format or structure
-    // while keeping the MB count, and the slice would then write past the
-    // picture's planes. Such a slice is rejected and the picture kept, as
-    // FFmpeg rejects a slice that changes these mid-picture.
-    let mismatched = pending.take_if(|ps| {
-        header.first_mb_in_slice > 0
-            && (ps.mb_width != mb_width
-                || ps.mb_height != mb_height
-                || ps.frame.chroma_format != chroma_format
-                || u32::from(ps.frame.bit_depth) != P::BIT_DEPTH
-                || ps.field_pic_flag != header.field_pic_flag
-                || ps.bottom_field_flag != header.bottom_field_flag
-                || ps.mbaff_frame_flag != header.mbaff_frame_flag)
-    });
+    // A continuation slice must code the picture it continues (PictureLayout)
+    let layout = plan.layout();
+    let mismatched = pending.take_if(|ps| header.first_mb_in_slice > 0 && ps.layout() != layout);
     if let Some(ps) = mismatched {
         return Err(SliceFailure {
             error: DecodeError::InvalidSyntax("slice does not match its picture's SPS"),

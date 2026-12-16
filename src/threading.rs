@@ -265,6 +265,17 @@ impl<M> ThreadedDecoder<M> {
                 }
 
                 match prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal) {
+                    // A slice continuing the picture with another layout is
+                    // dropped, as run_slice rejects it in the serial decoder;
+                    // otherwise its numbering and structure would describe
+                    // the picture in the DPB
+                    Ok(plan)
+                        if plan.header.first_mb_in_slice > 0
+                            && self
+                                .open
+                                .as_ref()
+                                .and_then(|open| open.slices.first())
+                                .is_some_and(|first| first.layout() != plan.layout()) => {}
                     Ok(plan) => {
                         if self.open.is_none() {
                             let seq = self.next_seq;
@@ -874,6 +885,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A non-reference slice continuing a reference picture under a 10-bit
+    /// SPS is rejected (PictureLayout), so the picture stays a reference and
+    /// the all-skip P picture after it copies its I_PCM samples (200). The
+    /// coordinator used to take the picture's nal_ref_idc and numbering from
+    /// that rejected slice, so threaded output lost the reference.
+    #[test]
+    fn rejected_continuation_slice_matches_serial() {
+        let data = std::fs::read(format!(
+            "{}/testdata/fuzz_regressions/threaded_rejected_last_slice.h264",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let nals = parse_annex_b(&data);
+        let serial = decode_serial(&nals);
+        assert_eq!(serial.len(), 3);
+        assert!(serial[2].y.iter().all(|&s| s == 200));
+        for threads in [1, 2, 4] {
+            assert_same(
+                &format!("{threads} threads"),
+                &serial,
+                &decode_threaded(&nals, threads),
+            );
         }
     }
 
