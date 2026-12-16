@@ -16,6 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **A broken header on the slice starting a new picture no longer drops
+  the previous picture**: `Decoder` and `OrderedDecoder` complete the
+  previous picture before reading the new slice's header, and when that
+  header failed (an unknown PPS, say) they returned the error and lost the
+  frame. It is now returned, and the error reported on the next call that
+  returns no frame, as `ThreadedDecoder` already did (it output the frame,
+  so the decoders disagreed).
+- **Slices continuing a picture are checked as FFmpeg checks them**: besides
+  the picture layout, a continuation slice must use the same SPS (by
+  content), the same PPS `transform_8x8_mode_flag`, and the same
+  reference/non-reference status as the picture, or it is rejected. Field
+  pairs for output also require the same chroma format.
+- **The `decode_threaded` fuzz target compares against `OrderedDecoder`**:
+  it checked only that `ThreadedDecoder` didn't panic, so output that
+  differed from the serial decoder on damaged streams went unnoticed.
 - **A slice continuing a picture under a different SPS no longer writes past
   its planes**: an SPS sent between a picture's slices could change the bit
   depth, chroma format, size or field structure while keeping the

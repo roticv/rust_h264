@@ -888,6 +888,27 @@ mod tests {
         }
     }
 
+    /// A broken header on the slice starting a new picture: the picture it
+    /// completed is output by every decoder (the serial ones dropped it).
+    #[test]
+    fn new_picture_header_error_matches_serial() {
+        let data = std::fs::read(format!(
+            "{}/testdata/fuzz_regressions/new_picture_header_error.h264",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let nals = parse_annex_b(&data);
+        let serial = decode_serial(&nals);
+        assert_eq!(serial.len(), 2);
+        for threads in [1, 2, 4] {
+            assert_same(
+                &format!("{threads} threads"),
+                &serial,
+                &decode_threaded(&nals, threads),
+            );
+        }
+    }
+
     /// A non-reference slice continuing a reference picture under a 10-bit
     /// SPS is rejected (PictureLayout), so the picture stays a reference and
     /// the all-skip P picture after it copies its I_PCM samples (200). The

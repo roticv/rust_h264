@@ -23,7 +23,7 @@ with `rustup toolchain install nightly` if you don't already have it.
 | `decode_annex_b` | End-to-end: parse Annex B + feed every NAL to `Decoder` |
 | `decode_avcc` | End-to-end: split input into avcC + sample, feed both to `Decoder` |
 | `decode_slice_data` | The macroblock layer: a real test stream with its slice NALs damaged by small edits (byte XORs, truncations) the fuzzer picks, decoded with `OrderedDecoder` |
-| `decode_threaded` | The `decode_slice_data` inputs decoded with `ThreadedDecoder` (3 threads) |
+| `decode_threaded` | The `decode_slice_data` inputs decoded with `ThreadedDecoder` (3 threads), whose frames must match `OrderedDecoder`'s |
 
 Whole-stream byte mutations (`decode_annex_b`) mostly break the SPS, PPS or
 slice header and stop there. `decode_slice_data` and `decode_threaded` keep

@@ -185,6 +185,8 @@ pub(crate) struct PictureState {
     /// samples (field lines for field pictures).
     pub(crate) crop_x: u32,
     pub(crate) crop_y: u32,
+    /// Of the slice that created the picture; later slices must match it
+    pub(crate) layout: PictureLayout,
 }
 
 /// Streaming H.264 decoder.
@@ -227,6 +229,9 @@ pub struct Decoder {
     /// The last frame returned came from a picture with MMCO 5, which starts
     /// a new output period (see [`OrderedDecoder`]).
     period_start: bool,
+    /// Error of a NAL that also completed the previous picture: the frame
+    /// was returned and the error waits for a call that returns no frame
+    deferred_error: Option<DecodeError>,
 }
 
 impl Default for Decoder {
@@ -245,6 +250,7 @@ impl Decoder {
             pending: None,
             pending_field: None,
             period_start: false,
+            deferred_error: None,
         }
     }
 
@@ -259,20 +265,40 @@ impl Decoder {
     ///   (e.g., SPS, PPS, SEI, or the first slice of a multi-slice picture).
     /// - `Err(e)` — the NAL was malformed or used an unsupported feature.
     ///
+    /// A slice that starts a new picture completes the previous one before
+    /// its own header is read. If that header is broken, the previous frame
+    /// is still returned, and the error on the next call that returns no
+    /// frame, as [`ThreadedDecoder`](crate::threading::ThreadedDecoder) does.
+    ///
     /// Call [`flush`](Self::flush) after the last NAL to retrieve any
     /// remaining buffered frame.
     pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Option<Frame>, DecodeError> {
+        match self.decode_nal_split(nal) {
+            (Some(frame), Err(e)) => {
+                self.deferred_error.get_or_insert(e);
+                Ok(Some(frame))
+            }
+            (Some(frame), Ok(())) => Ok(Some(frame)),
+            (None, Err(e)) => Err(e),
+            (None, Ok(())) => self.deferred_error.take().map_or(Ok(None), Err),
+        }
+    }
+
+    /// [`decode_nal`](Self::decode_nal) returning the completed previous
+    /// frame (if any) and this NAL's result separately, so a broken slice
+    /// header doesn't lose the frame its slice completed.
+    fn decode_nal_split(&mut self, nal: &NalUnit) -> (Option<Frame>, Result<(), DecodeError>) {
         #[cfg(feature = "profile")]
         let _profile_timer = crate::profile::PhaseTimer::start(crate::profile::Phase::DecodeNal);
         match nal.nal_unit_type {
-            NalUnitType::Sps | NalUnitType::Pps => {
-                store_parameter_set(&mut self.sps_table, &mut self.pps_table, &mut self.dpb, nal)?;
-                Ok(None)
-            }
-            NalUnitType::Sei => Ok(None),
+            NalUnitType::Sps | NalUnitType::Pps => (
+                None,
+                store_parameter_set(&mut self.sps_table, &mut self.pps_table, &mut self.dpb, nal),
+            ),
+            NalUnitType::Sei => (None, Ok(())),
             NalUnitType::SliceIdr | NalUnitType::Slice => {
                 if is_redundant_slice(&self.sps_table, &self.pps_table, nal) {
-                    return Ok(None);
+                    return (None, Ok(()));
                 }
                 // Peek at first_mb_in_slice to detect new vs continuation slice
                 let mut peek = BitstreamReader::new(&nal.rbsp);
@@ -297,15 +323,13 @@ impl Decoder {
                 // previous picture is still returned). Errors that leave no
                 // picture, such as a broken slice header starting a new
                 // one, are.
-                match self.decode_slice(nal) {
-                    Ok(()) => {}
-                    Err(_e) if self.pending.is_some() => {}
-                    Err(e) => return Err(e),
-                }
-
-                Ok(prev_frame)
+                let result = match self.decode_slice(nal) {
+                    Err(_e) if self.pending.is_some() => Ok(()),
+                    result => result,
+                };
+                (prev_frame, result)
             }
-            _ => Ok(None),
+            _ => (None, Ok(())),
         }
     }
 
@@ -314,6 +338,7 @@ impl Decoder {
     /// final frame, which is otherwise held internally awaiting a new picture
     /// to trigger its release.
     pub fn flush(&mut self) -> Option<Frame> {
+        self.deferred_error = None;
         let frame = self.finalize_pending();
         if frame.is_some() {
             return frame;
@@ -498,48 +523,43 @@ pub(crate) struct SlicePlan {
     pub(crate) crop_y: u32,
 }
 
-/// What a slice continuing a picture must share with it. An SPS sent between
-/// a picture's slices can change any of these while keeping the MB count; a
-/// slice that differs would write into planes laid out for another picture,
-/// so it is rejected and the picture kept, as FFmpeg rejects a slice that
-/// changes them mid-picture. `run_slice` checks it against the picture it
-/// continues and `ThreadedDecoder` against the picture's first slice, so
-/// both keep the same slices.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a slice continuing a picture must share with it, as FFmpeg checks
+/// between the slices of a picture (`ff_h264_queue_decode_slice`): the same SPS (by
+/// content, so a re-sent identical SPS is fine), the PPS's
+/// transform_8x8_mode_flag, the frame or field structure, and whether it is
+/// a reference. An SPS sent between a picture's slices can change the MB
+/// size, sample format or MBAFF while keeping the MB count, and a slice
+/// decoded anyway writes into planes laid out for another picture; such a
+/// slice is rejected and the picture kept. `run_slice` checks it against the
+/// picture it continues and `ThreadedDecoder` against the picture's first
+/// slice, so both keep the same slices.
+#[derive(Clone)]
 pub(crate) struct PictureLayout {
-    mb_width: u32,
-    mb_height: u32,
-    chroma_format: ChromaFormat,
-    bit_depth: u8,
+    sps: Arc<Sps>,
+    transform_8x8_mode: bool,
     field_pic: bool,
     bottom_field: bool,
-    mbaff: bool,
+    reference: bool,
+}
+
+impl PartialEq for PictureLayout {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.sps, &other.sps) || *self.sps == *other.sps)
+            && self.transform_8x8_mode == other.transform_8x8_mode
+            && self.field_pic == other.field_pic
+            && self.bottom_field == other.bottom_field
+            && self.reference == other.reference
+    }
 }
 
 impl SlicePlan {
     pub(crate) fn layout(&self) -> PictureLayout {
         PictureLayout {
-            mb_width: self.mb_width,
-            mb_height: self.mb_height,
-            chroma_format: ChromaFormat::from_idc(self.sps.chroma_format_idc),
-            bit_depth: 8 + self.sps.bit_depth_luma_minus8 as u8,
+            sps: self.sps.clone(),
+            transform_8x8_mode: self.pps.transform_8x8_mode_flag,
             field_pic: self.header.field_pic_flag,
             bottom_field: self.header.bottom_field_flag,
-            mbaff: self.header.mbaff_frame_flag,
-        }
-    }
-}
-
-impl PictureState {
-    fn layout(&self) -> PictureLayout {
-        PictureLayout {
-            mb_width: self.mb_width,
-            mb_height: self.mb_height,
-            chroma_format: self.frame.chroma_format,
-            bit_depth: self.frame.bit_depth,
-            field_pic: self.field_pic_flag,
-            bottom_field: self.bottom_field_flag,
-            mbaff: self.mbaff_frame_flag,
+            reference: self.nal_ref_idc != 0,
         }
     }
 }
@@ -960,10 +980,10 @@ fn run_slice_px<P: Pixel>(
     let chroma_format = ChromaFormat::from_idc(sps.chroma_format_idc);
     // A continuation slice must code the picture it continues (PictureLayout)
     let layout = plan.layout();
-    let mismatched = pending.take_if(|ps| header.first_mb_in_slice > 0 && ps.layout() != layout);
+    let mismatched = pending.take_if(|ps| header.first_mb_in_slice > 0 && ps.layout != layout);
     if let Some(ps) = mismatched {
         return Err(SliceFailure {
-            error: DecodeError::InvalidSyntax("slice does not match its picture's SPS"),
+            error: DecodeError::InvalidSyntax("slice does not match its picture's parameters"),
             state: Box::new(ps),
         });
     }
@@ -1032,6 +1052,7 @@ fn run_slice_px<P: Pixel>(
             max_frame_num: 1u32 << (sps.log2_max_frame_num_minus4 + 4).min(31),
             crop_x: plan.crop_x,
             crop_y: plan.crop_y,
+            layout: plan.layout(),
         }
     };
 
@@ -1084,6 +1105,7 @@ fn run_slice_px<P: Pixel>(
         max_frame_num,
         crop_x,
         crop_y,
+        layout: ps_layout,
     } = ps;
 
     // Increment slice ID for continuation slices so boundary checks work.
@@ -1516,6 +1538,7 @@ fn run_slice_px<P: Pixel>(
         max_frame_num,
         crop_x,
         crop_y,
+        layout: ps_layout,
     };
     match result {
         Ok(()) => Ok(state),
@@ -1936,12 +1959,14 @@ pub(crate) fn finish_output(
             let mut v = vec![0u8; (w / 2) * (full_h >> sy)];
             let cw = w / 2;
 
-            // The two fields must agree on geometry and hold enough samples;
-            // a corrupt stream can change SPS dimensions between fields.
+            // The two fields must agree on geometry and sample format and
+            // hold enough samples; a corrupt stream can change the SPS
+            // between fields.
             let ch = field_h >> sy;
             let field_ok = |f: &Frame| {
                 f.width as usize == width
                     && f.bit_depth == bit_depth
+                    && f.chroma_format == chroma_format
                     && f.y.len() >= field_h * w
                     && f.u.len() >= ch * cw
                     && f.v.len() >= ch * cw
@@ -2061,6 +2086,9 @@ pub struct OrderedDecoder<M = ()> {
     /// (oldest) one out. Bounds reorder latency for streams with
     /// infrequent IDRs.
     max_depth: usize,
+    /// Error of a NAL that also output frames, reported on the next call
+    /// that outputs none (as `ThreadedDecoder` does)
+    deferred_error: Option<DecodeError>,
 }
 
 impl<M> Default for OrderedDecoder<M> {
@@ -2090,6 +2118,7 @@ impl<M> OrderedDecoder<M> {
             building_meta: None,
             gop_id: 0,
             max_depth: max_depth.max(1),
+            deferred_error: None,
         }
     }
 }
@@ -2205,7 +2234,8 @@ impl<M> OrderedDecoder<M> {
         // (the picture that just got finalized when this NAL started a new
         // one), so the returned frame still belongs to the current gop_id.
         let mut finalized_previous = false;
-        if let Some(frame) = self.inner.decode_nal(nal)? {
+        let (frame, result) = self.inner.decode_nal_split(nal);
+        if let Some(frame) = frame {
             finalized_previous = true;
             let frame_meta = self.building_meta.take();
             // A picture with MMCO 5 starts a new output period: everything
@@ -2215,6 +2245,19 @@ impl<M> OrderedDecoder<M> {
                 self.drain_completed_gops(&mut output);
             }
             self.buffer.push((self.gop_id, frame, frame_meta));
+        }
+        if let Err(e) = result {
+            // The slice that completed the previous picture failed: that
+            // frame is kept, but the slice starts no picture (no metadata,
+            // no GOP bump), as in ThreadedDecoder
+            while self.buffer.len() > self.max_depth {
+                output.push(self.pop_lowest());
+            }
+            if output.is_empty() {
+                return Err(e);
+            }
+            self.deferred_error.get_or_insert(e);
+            return Ok(output);
         }
 
         if is_slice && (finalized_previous || self.building_meta.is_none()) {
@@ -2236,10 +2279,16 @@ impl<M> OrderedDecoder<M> {
             output.push(self.pop_lowest());
         }
 
+        if output.is_empty() {
+            if let Some(e) = self.deferred_error.take() {
+                return Err(e);
+            }
+        }
         Ok(output)
     }
 
     fn flush_buffered(&mut self) -> Vec<(Frame, Option<M>)> {
+        self.deferred_error = None;
         // First, get any final pending frame from the inner decoder.
         if let Some(frame) = self.inner.flush() {
             let frame_meta = self.building_meta.take();
@@ -4292,6 +4341,29 @@ mod tests {
     #[test]
     fn test_fuzz_regression_ordered_failed_first_slice_meta() {
         fuzz_decode_annex_b("ordered_failed_first_slice_meta.h264");
+    }
+
+    /// The slice starting the second picture names a PPS that doesn't exist.
+    /// It completes the first picture before its header fails, and that
+    /// frame used to be dropped with the error; it is now returned, and the
+    /// error reported on a later call.
+    #[test]
+    fn test_new_picture_header_error_keeps_previous_frame() {
+        let path = format!(
+            "{}/testdata/fuzz_regressions/new_picture_header_error.h264",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let data = std::fs::read(&path).unwrap();
+        let mut decoder = Decoder::new();
+        let (mut frames, mut errors) = (0, 0);
+        for nal in &parse_annex_b(&data) {
+            match decoder.decode_nal(nal) {
+                Ok(frame) => frames += frame.is_some() as usize,
+                Err(_) => errors += 1,
+            }
+        }
+        frames += decoder.flush().is_some() as usize;
+        assert_eq!((frames, errors), (2, 1));
     }
 
     /// A new SPS between a picture's slices that keeps the size but makes
