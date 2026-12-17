@@ -229,6 +229,9 @@ pub struct Decoder {
     /// The last frame returned came from a picture with MMCO 5, which starts
     /// a new output period (see [`OrderedDecoder`]).
     period_start: bool,
+    /// Picture events since the last [`take_picture_events`]
+    /// (Self::take_picture_events), for `OrderedDecoder`'s metadata
+    events: PictureEvents,
     /// Error of a NAL that also completed the previous picture: the frame
     /// was returned and the error waits for a call that returns no frame
     deferred_error: Option<DecodeError>,
@@ -250,6 +253,7 @@ impl Decoder {
             pending: None,
             pending_field: None,
             period_start: false,
+            events: PictureEvents::default(),
             deferred_error: None,
         }
     }
@@ -338,14 +342,15 @@ impl Decoder {
     /// final frame, which is otherwise held internally awaiting a new picture
     /// to trigger its release.
     pub fn flush(&mut self) -> Option<Frame> {
-        self.deferred_error = None;
-        let frame = self.finalize_pending();
-        if frame.is_some() {
-            return frame;
-        }
         // If a single field is pending (complement never arrived), output it
         // as a half-height frame rather than losing it.
-        self.pending_field.take()
+        self.flush_pending().or_else(|| self.pending_field.take())
+    }
+
+    /// First step of [`flush`](Self::flush): finalize the pending picture.
+    fn flush_pending(&mut self) -> Option<Frame> {
+        self.deferred_error = None;
+        self.finalize_pending()
     }
 
     /// Frame rate from the most recently parsed SPS's VUI timing info, as
@@ -392,9 +397,21 @@ impl Decoder {
             );
         }
         let mmco5 = has_mmco5(&ps.mmco_ops);
+        self.events.finalized_field = Some(ps.field_pic_flag);
         let frame = finish_output(ps, &mut self.pending_field);
         self.period_start = mmco5 && frame.is_some();
         frame
+    }
+
+    /// Take the picture events of the last call: whether it finalized a
+    /// picture (and whether that was a field) and whether it started one.
+    pub(crate) fn take_picture_events(&mut self) -> PictureEvents {
+        core::mem::take(&mut self.events)
+    }
+
+    /// Whether a first field is held awaiting its complement.
+    pub(crate) fn has_pending_field(&self) -> bool {
+        self.pending_field.is_some()
     }
 
     /// Whether the frame just returned starts a new output period (its
@@ -406,6 +423,9 @@ impl Decoder {
     fn decode_slice(&mut self, nal: &NalUnit) -> Result<(), DecodeError> {
         let plan = prepare_slice(&self.sps_table, &self.pps_table, &mut self.dpb, nal)?;
         let pending = self.pending.take();
+        // run_slice always leaves a picture (on failure, the MBs decoded
+        // before the error), a new one when none was pending
+        self.events.started_picture = pending.is_none();
         match run_slice(&plan, pending, None) {
             Ok(ps) => {
                 self.pending = Some(ps);
@@ -417,6 +437,16 @@ impl Decoder {
             }
         }
     }
+}
+
+/// What the inner decoder did with pictures during one call, so that
+/// `OrderedDecoder` can keep each picture's metadata with it.
+#[derive(Default)]
+pub(crate) struct PictureEvents {
+    /// A picture was finalized: `Some(field_pic_flag)`
+    finalized_field: Option<bool>,
+    /// A slice started a new picture
+    started_picture: bool,
 }
 
 /// Reject sequences this decoder cannot decode correctly. Only 8- and
@@ -1061,7 +1091,7 @@ fn run_slice_px<P: Pixel>(
         mut frame,
         frame_num: _ps_frame_num,
         poc: _ps_poc,
-        field_poc: ps_field_poc,
+        field_poc: _ps_field_poc,
         nal_unit_type: _ps_nal_type,
         nal_ref_idc: _ps_nal_ref_idc,
         mut nc_luma,
@@ -1492,9 +1522,12 @@ fn run_slice_px<P: Pixel>(
     // Deblocking and DPB insertion happen in finalize_pending().
     let state = PictureState {
         frame,
+        // Numbering comes from the last slice, all of it (the coordinator
+        // of ThreadedDecoder does the same); a damaged continuation slice
+        // can carry another POC
         frame_num: header.frame_num,
         poc: current_poc,
-        field_poc: ps_field_poc,
+        field_poc: plan.field_poc,
         nal_unit_type: plan.nal_unit_type,
         nal_ref_idc: plan.nal_ref_idc,
         nc_luma,
@@ -2080,6 +2113,9 @@ pub struct OrderedDecoder<M = ()> {
     /// When `Decoder::decode_nal` finalizes that picture one NAL later, this
     /// value is moved into the reorder buffer with the returned frame.
     building_meta: Option<M>,
+    /// Metadata of the first field the inner decoder holds awaiting its
+    /// complement; the completed pair keeps it (as in `ThreadedDecoder`)
+    field_meta: Option<M>,
     /// Monotonically incrementing GOP id, bumped on each IDR boundary.
     gop_id: u32,
     /// Maximum frames to keep in the buffer before forcing the lowest
@@ -2116,6 +2152,7 @@ impl<M> OrderedDecoder<M> {
             inner: Decoder::new(),
             buffer: Vec::new(),
             building_meta: None,
+            field_meta: None,
             gop_id: 0,
             max_depth: max_depth.max(1),
             deferred_error: None,
@@ -2225,19 +2262,17 @@ impl<M> OrderedDecoder<M> {
     ) -> Result<Vec<(Frame, Option<M>)>, DecodeError> {
         let mut output = Vec::new();
         let is_idr = nal.nal_unit_type == NalUnitType::SliceIdr;
-        let is_slice = matches!(
-            nal.nal_unit_type,
-            NalUnitType::Slice | NalUnitType::SliceIdr
-        );
 
         // Decode the NAL. Note that decode_nal returns the PREVIOUS frame
         // (the picture that just got finalized when this NAL started a new
         // one), so the returned frame still belongs to the current gop_id.
-        let mut finalized_previous = false;
         let (frame, result) = self.inner.decode_nal_split(nal);
+        let events = self.inner.take_picture_events();
+        let frame_meta = self.finalized_meta(events.finalized_field, frame.is_some());
+        if events.started_picture {
+            self.building_meta = meta;
+        }
         if let Some(frame) = frame {
-            finalized_previous = true;
-            let frame_meta = self.building_meta.take();
             // A picture with MMCO 5 starts a new output period: everything
             // decoded before it is output first (spec C.4.4)
             if self.inner.take_period_start() {
@@ -2248,8 +2283,8 @@ impl<M> OrderedDecoder<M> {
         }
         if let Err(e) = result {
             // The slice that completed the previous picture failed: that
-            // frame is kept, but the slice starts no picture (no metadata,
-            // no GOP bump), as in ThreadedDecoder
+            // frame is kept, but the slice starts no picture (no GOP bump),
+            // as in ThreadedDecoder
             while self.buffer.len() > self.max_depth {
                 output.push(self.pop_lowest());
             }
@@ -2258,10 +2293,6 @@ impl<M> OrderedDecoder<M> {
             }
             self.deferred_error.get_or_insert(e);
             return Ok(output);
-        }
-
-        if is_slice && (finalized_previous || self.building_meta.is_none()) {
-            self.building_meta = meta;
         }
 
         // After pushing, advance the GOP if this NAL was an IDR start.
@@ -2289,9 +2320,21 @@ impl<M> OrderedDecoder<M> {
 
     fn flush_buffered(&mut self) -> Vec<(Frame, Option<M>)> {
         self.deferred_error = None;
-        // First, get any final pending frame from the inner decoder.
-        if let Some(frame) = self.inner.flush() {
-            let frame_meta = self.building_meta.take();
+        // First, get any final pending frame from the inner decoder: the
+        // pending picture, or a lone held first field.
+        // The held field's metadata is settled before the field is taken.
+        let frame = self.inner.flush_pending();
+        let events = self.inner.take_picture_events();
+        let frame_meta = self.finalized_meta(events.finalized_field, frame.is_some());
+        let frame = match frame {
+            Some(frame) => Some((frame, frame_meta)),
+            None => self
+                .inner
+                .pending_field
+                .take()
+                .map(|field| (field, self.field_meta.take())),
+        };
+        if let Some((frame, frame_meta)) = frame {
             if self.inner.take_period_start() {
                 self.gop_id += 1;
             }
@@ -2344,6 +2387,32 @@ impl<M> OrderedDecoder<M> {
             .unwrap();
         let (_, frame, meta) = self.buffer.remove(idx);
         (frame, meta)
+    }
+
+    /// Metadata of the frame output when the inner decoder finalized a
+    /// picture (`finalized` is its field_pic_flag; `output` whether that
+    /// gave a frame). A second field's frame keeps its first field's
+    /// metadata, and a field held as a first field keeps its own until then;
+    /// a frame picture leaves a held field's metadata alone.
+    fn finalized_meta(&mut self, finalized: Option<bool>, output: bool) -> Option<M> {
+        let is_field = finalized?;
+        let meta = self.building_meta.take();
+        if output {
+            if is_field {
+                if let Some(first) = self.field_meta.take() {
+                    return Some(first);
+                }
+            }
+            return meta;
+        }
+        if is_field {
+            self.field_meta = if self.inner.has_pending_field() {
+                meta
+            } else {
+                None
+            };
+        }
+        None
     }
 
     fn expect_meta((frame, meta): (Frame, Option<M>)) -> (Frame, M) {
@@ -4364,6 +4433,15 @@ mod tests {
         }
         frames += decoder.flush().is_some() as usize;
         assert_eq!((frames, errors), (2, 1));
+    }
+
+    /// A first field held when a broken slice header completed the picture
+    /// after it, or when the stream ended: OrderedDecoder had no metadata
+    /// for the field and panicked when flushing it.
+    #[test]
+    fn test_fuzz_regression_held_field_meta() {
+        fuzz_decode_annex_b("held_field_meta_after_header_error.h264");
+        fuzz_decode_annex_b("lone_last_field_meta.h264");
     }
 
     /// A new SPS between a picture's slices that keeps the size but makes

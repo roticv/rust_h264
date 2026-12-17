@@ -909,6 +909,61 @@ mod tests {
         }
     }
 
+    /// Damaged streams that leave a first field held: one when a broken
+    /// slice header completes the picture after it, one when the stream
+    /// ends. OrderedDecoder kept no metadata for a held field, so outputting
+    /// it panicked; both decoders now give a field pair its first field's
+    /// metadata and a held field its own.
+    #[test]
+    fn held_field_meta_matches_serial() {
+        for name in [
+            "held_field_meta_after_header_error.h264",
+            "lone_last_field_meta.h264",
+        ] {
+            let data = std::fs::read(format!(
+                "{}/testdata/fuzz_regressions/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let nals = parse_annex_b(&data);
+            let serial = decode_serial_meta(&nals, 16);
+            assert!(!serial.is_empty());
+            let (serial_frames, serial_meta): (Vec<_>, Vec<_>) = serial.into_iter().unzip();
+            for threads in [1, 2, 4] {
+                let threaded = decode_threaded_meta(&nals, threads, 16);
+                let (threaded_frames, threaded_meta): (Vec<_>, Vec<_>) =
+                    threaded.into_iter().unzip();
+                let what = format!("{name}, {threads} threads");
+                assert_same(&what, &serial_frames, &threaded_frames);
+                assert_eq!(serial_meta, threaded_meta, "{what}: metadata differs");
+            }
+        }
+    }
+
+    /// A damaged first slice of an MBAFF picture continues the picture
+    /// before it with another POC. The serial decoder took that slice's
+    /// POC but kept the first slice's field POCs, the coordinator took both
+    /// from it, so field MBs of a later B picture referencing it (implicit
+    /// weights, temporal direct) decoded differently.
+    #[test]
+    fn continuation_slice_field_poc_matches_serial() {
+        let data = std::fs::read(format!(
+            "{}/testdata/fuzz_regressions/continuation_slice_field_poc.h264",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let nals = parse_annex_b(&data);
+        let serial = decode_serial(&nals);
+        assert_eq!(serial.len(), 23);
+        for threads in [1, 2, 4] {
+            assert_same(
+                &format!("{threads} threads"),
+                &serial,
+                &decode_threaded(&nals, threads),
+            );
+        }
+    }
+
     /// A non-reference slice continuing a reference picture under a 10-bit
     /// SPS is rejected (PictureLayout), so the picture stays a reference and
     /// the all-skip P picture after it copies its I_PCM samples (200). The

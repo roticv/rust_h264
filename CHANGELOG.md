@@ -16,6 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decode_nal`/`flush`.
 
 ### Fixed
+- **`OrderedDecoder` keeps the metadata of a held first field**: it stored
+  metadata only for the picture being built, so a first field waiting for
+  its second field had none of its own. When a broken slice header then
+  completed the picture after it, or the stream ended on a lone field,
+  `flush` output that field without metadata and panicked (found by fuzzing
+  `decode_slice_data`). It now follows `ThreadedDecoder`: a held field
+  keeps its own metadata, and a field pair takes its first field's.
+- **A damaged slice continuing a picture with another POC no longer makes
+  `ThreadedDecoder` differ from the serial decoders**: the serial decoders
+  took the frame_num and POC from the picture's last slice but kept the
+  first slice's field POCs, while `ThreadedDecoder` took all of them from
+  the last slice. Field macroblocks of later pictures that referenced it
+  (implicit weights, temporal direct) decoded differently. All numbering
+  now comes from the last slice (found by fuzzing `decode_threaded`).
 - **A broken header on the slice starting a new picture no longer drops
   the previous picture**: `Decoder` and `OrderedDecoder` complete the
   previous picture before reading the new slice's header, and when that
@@ -30,7 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pairs for output also require the same chroma format.
 - **The `decode_threaded` fuzz target compares against `OrderedDecoder`**:
   it checked only that `ThreadedDecoder` didn't panic, so output that
-  differed from the serial decoder on damaged streams went unnoticed.
+  differed from the serial decoder on damaged streams went unnoticed. It
+  compares each frame's metadata too.
 - **A slice continuing a picture under a different SPS no longer writes past
   its planes**: an SPS sent between a picture's slices could change the bit
   depth, chroma format, size or field structure while keeping the
