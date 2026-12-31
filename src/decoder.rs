@@ -529,14 +529,16 @@ impl PictureStorageBudget {
 }
 
 /// A streaming decoder with macroblock admission and a picture-storage check
-/// before initializing a picture, copying it into the decoded picture buffer,
-/// cropping progressive output, or copying a reference to fill a frame-number gap.
+/// before initializing a picture, growing its slice deblocking table, copying it
+/// into the decoded picture buffer, cropping progressive output, or copying a
+/// reference to fill a frame-number gap.
 ///
 /// The byte count includes live coded planes, pending picture arrays, stored
 /// reference motion data and buffers set to coexist with them at each
-/// checkpoint. It does not bound all allocations: parameter sets, building
-/// reference lists and field views, variable slice storage and interlaced output
-/// cropping or field assembly require additional checks.
+/// checkpoint. It measures requested heap sizes, excluding allocator overhead
+/// and rounding. Parameter sets, building reference lists and field views,
+/// other variable slice storage, and interlaced output cropping or field
+/// assembly require additional checks.
 pub struct PictureLimitedDecoder {
     inner: MacroblockLimitedDecoder,
 }
@@ -998,24 +1000,35 @@ impl Decoder {
         let Some(plan) = plan else {
             return Ok(());
         };
+        let mut slice_deblock_growth = 0;
         if let Some(budget) = budget {
-            if !budget.reserve(plan.total_mbs)
-                || !budget.admit_picture_storage(|| {
-                    let bytes = self
-                        .live_picture_storage()?
-                        .checked_add(finalized.map_or(Some(0), Frame::storage_bytes)?)?;
-                    let additional = if self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|picture| plan.reuses(picture))
-                    {
-                        0
-                    } else {
-                        plan.picture_allocation_bytes()?
-                    };
-                    bytes.checked_add(additional)
-                })
-            {
+            if !budget.reserve(plan.total_mbs) {
+                return Ok(());
+            }
+            if !budget.admit_picture_storage(|| {
+                let continued = self.pending.as_ref().filter(|picture| plan.reuses(picture));
+                let bytes = self
+                    .live_picture_storage()?
+                    .checked_add(finalized.map_or(Some(0), Frame::storage_bytes)?)?;
+                let additional = if continued.is_some() {
+                    0
+                } else {
+                    plan.picture_allocation_bytes()?
+                };
+                let slots = usize::from(next_slice_id(continued)) + 1;
+                let capacity = continued.map_or(0, |picture| picture.slice_deblock.capacity());
+                if slots > capacity {
+                    slice_deblock_growth = capacity
+                        .saturating_mul(2)
+                        .max(slots)
+                        .min(usize::from(deblock::MB_NOT_DECODED));
+                }
+                // The old buffer remains live until its records have been copied.
+                bytes.checked_add(additional)?.checked_add(
+                    slice_deblock_growth
+                        .checked_mul(core::mem::size_of::<deblock::SliceDeblock>())?,
+                )
+            }) {
                 return Ok(());
             }
         }
@@ -1023,7 +1036,7 @@ impl Decoder {
         // run_slice always leaves a picture (on failure, the MBs decoded
         // before the error), a new one when none was pending
         self.events.started_picture = pending.is_none();
-        match run_slice(&plan, pending, None) {
+        match run_slice_with_deblock_growth(&plan, pending, None, slice_deblock_growth) {
             Ok(ps) => {
                 self.pending = Some(ps);
                 Ok(())
@@ -1606,16 +1619,33 @@ pub(crate) struct SliceFailure {
     pub(crate) state: Box<PictureState>,
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn run_slice(
     plan: &SlicePlan,
     pending: Option<PictureState>,
     sync: Option<&mut RowSync>,
 ) -> Result<PictureState, SliceFailure> {
+    run_slice_with_deblock_growth(plan, pending, sync, 0)
+}
+
+fn next_slice_id(continued: Option<&PictureState>) -> u16 {
+    // At the last ID, overwrite its settings instead of using the not-decoded marker.
+    continued.map_or(0, |picture| {
+        (picture.current_slice_id + 1).min(deblock::MB_NOT_DECODED - 1)
+    })
+}
+
+fn run_slice_with_deblock_growth(
+    plan: &SlicePlan,
+    pending: Option<PictureState>,
+    sync: Option<&mut RowSync>,
+    slice_deblock_growth: usize,
+) -> Result<PictureState, SliceFailure> {
     // The slice decoder is compiled once per sample type
     if plan.sps.bit_depth_luma_minus8 == 2 {
-        run_slice_px::<u16>(plan, pending, sync)
+        run_slice_px::<u16>(plan, pending, sync, slice_deblock_growth)
     } else {
-        run_slice_px::<u8>(plan, pending, sync)
+        run_slice_px::<u8>(plan, pending, sync, slice_deblock_growth)
     }
 }
 
@@ -1624,6 +1654,7 @@ fn run_slice_px<P: Pixel>(
     plan: &SlicePlan,
     mut pending: Option<PictureState>,
     mut sync: Option<&mut RowSync>,
+    slice_deblock_growth: usize,
 ) -> Result<PictureState, SliceFailure> {
     // Covers everything before the MB loop: PictureState allocation and
     // entropy decoder init.
@@ -1671,7 +1702,9 @@ fn run_slice_px<P: Pixel>(
             state: Box::new(ps),
         });
     }
-    let is_continuation = pending.as_ref().is_some_and(|picture| plan.reuses(picture));
+    let continued = pending.as_ref().filter(|picture| plan.reuses(picture));
+    let this_slice_id = next_slice_id(continued);
+    let is_continuation = continued.is_some();
     let ps = if is_continuation {
         pending.take().unwrap()
     } else {
@@ -1767,7 +1800,7 @@ fn run_slice_px<P: Pixel>(
         mut blk_is_direct,
         mut is_i16x16,
         mut mb_slice_id,
-        mut current_slice_id,
+        current_slice_id: _,
         prev_mb_qp: _,
         last_qp_delta_nonzero: _,
         mmco_ops: _ps_mmco_ops,
@@ -1790,21 +1823,19 @@ fn run_slice_px<P: Pixel>(
         layout: ps_layout,
     } = ps;
 
-    // Increment slice ID for continuation slices so boundary checks work.
-    // Past 65534 slices in one picture (only possible above 4K with tiny
-    // slices) the last ID is shared rather than wrapping or reaching the
-    // not-decoded marker.
-    if is_continuation {
-        current_slice_id = (current_slice_id + 1).min(deblock::MB_NOT_DECODED - 1);
-    }
-    let this_slice_id = current_slice_id;
-
     // This slice's deblocking settings, at its ID
     let this_slice_deblock = deblock::SliceDeblock {
         disable_deblocking_filter_idc: header.disable_deblocking_filter_idc,
         slice_alpha_c0_offset_div2: header.slice_alpha_c0_offset_div2,
         slice_beta_offset_div2: header.slice_beta_offset_div2,
     };
+    if slice_deblock_growth != 0 {
+        // A non-ZST filled Vec requests exactly this many slots from the allocator.
+        let mut replacement = vec![this_slice_deblock; slice_deblock_growth];
+        replacement.clear();
+        replacement.extend_from_slice(&slice_deblock);
+        slice_deblock = replacement;
+    }
     slice_deblock.resize(usize::from(this_slice_id), this_slice_deblock);
     slice_deblock.push(this_slice_deblock);
 
@@ -2203,7 +2234,7 @@ fn run_slice_px<P: Pixel>(
         blk_is_direct,
         is_i16x16,
         mb_slice_id,
-        current_slice_id,
+        current_slice_id: this_slice_id,
         prev_mb_qp,
         last_qp_delta_nonzero,
         mmco_ops: header.mmco_ops.clone(),
@@ -3295,6 +3326,82 @@ mod tests {
             .unwrap()
             .expect("crop at the exact limit");
         assert_eq!((bounded.width, bounded.height), (104, 64));
+        assert!(bounded.y == legacy.y && bounded.u == legacy.u && bounded.v == legacy.v);
+    }
+
+    #[test]
+    fn picture_storage_admits_multislice_metadata_replacement_at_exact_limit() {
+        let nals = parse_annex_b(include_bytes!("../testdata/ms_cabac_i4_test.h264"));
+        let slices: Vec<_> = nals
+            .iter()
+            .enumerate()
+            .filter(|(_, nal)| {
+                matches!(
+                    nal.nal_unit_type,
+                    NalUnitType::Slice | NalUnitType::SliceIdr
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(slices.len(), 4);
+        let third = slices[2];
+        let setup = || {
+            let mut bounded = PictureLimitedDecoder::new(usize::MAX, usize::MAX);
+            for nal in &nals[..third] {
+                assert!(bounded.decode_nal(nal).unwrap().is_none());
+            }
+            bounded
+        };
+
+        let mut exact = setup();
+        let pending = exact.inner.decoder.pending.as_ref().unwrap();
+        assert_eq!(pending.current_slice_id, 1);
+        assert_eq!(pending.slice_deblock.len(), 2);
+        assert_eq!(pending.slice_deblock.capacity(), 2);
+        let required = exact.inner.decoder.live_picture_storage().unwrap()
+            + 4 * core::mem::size_of::<deblock::SliceDeblock>();
+
+        let mut below = setup();
+        below.inner.budget.picture_storage.as_mut().unwrap().limit = required - 1;
+        let refusal = PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: required - 1,
+        };
+        assert!(matches!(
+            below.decode_nal(&nals[third]),
+            Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal
+        ));
+        let refused = below.inner.decoder.pending.as_ref().unwrap();
+        assert_eq!(refused.current_slice_id, pending.current_slice_id);
+        assert_eq!(refused.slice_deblock, pending.slice_deblock);
+        assert_eq!(
+            refused.slice_deblock.capacity(),
+            pending.slice_deblock.capacity()
+        );
+        assert_eq!(refused.mb_slice_id, pending.mb_slice_id);
+        assert!(matches!(
+            below.flush(),
+            Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal
+        ));
+
+        exact.inner.budget.picture_storage.as_mut().unwrap().limit = required;
+        for nal in &nals[third..] {
+            assert!(exact.decode_nal(nal).unwrap().is_none());
+        }
+        let pending = exact.inner.decoder.pending.as_ref().unwrap();
+        assert_eq!(pending.current_slice_id, 3);
+        assert_eq!(pending.slice_deblock.len(), 4);
+        assert_eq!(pending.slice_deblock.capacity(), 4);
+
+        // Finalization has its own reference-copy budget test.
+        exact.inner.budget.picture_storage.as_mut().unwrap().limit = usize::MAX;
+        let bounded = exact.flush().unwrap().expect("bounded output");
+        let mut legacy = Decoder::new();
+        for nal in &nals {
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        let legacy = legacy.flush().expect("legacy output");
+        assert_eq!((bounded.width, bounded.height), (64, 64));
         assert!(bounded.y == legacy.y && bounded.u == legacy.u && bounded.v == legacy.v);
     }
 
