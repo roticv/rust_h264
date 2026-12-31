@@ -236,6 +236,27 @@ impl PictureState {
         .into_iter()
         .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
     }
+
+    fn crop_requires_copy(&self, coded_width: usize) -> bool {
+        self.crop_x != 0 || self.crop_y != 0 || self.frame.width as usize != coded_width
+    }
+
+    fn progressive_crop_storage_bytes(&self) -> Option<usize> {
+        if self.field_pic_flag || self.mbaff_frame_flag {
+            return Some(0);
+        }
+        let coded_width = usize::try_from(self.mb_width).ok()?.checked_mul(16)?;
+        if !self.crop_requires_copy(coded_width) {
+            return Some(0);
+        }
+        let width = usize::try_from(self.frame.width).ok()?;
+        let height = usize::try_from(self.frame.height).ok()?;
+        let chroma_height = height >> self.frame.chroma_format.shift_y();
+        let samples = width
+            .checked_mul(height)?
+            .checked_add((width / 2).checked_mul(chroma_height)?.checked_mul(2)?)?;
+        samples.checked_mul(self.frame.bytes_per_sample())
+    }
 }
 
 /// Streaming H.264 decoder.
@@ -509,13 +530,13 @@ impl PictureStorageBudget {
 
 /// A streaming decoder with macroblock admission and a picture-storage check
 /// before initializing a picture, copying it into the decoded picture buffer,
-/// or copying a reference to fill a frame-number gap.
+/// cropping progressive output, or copying a reference to fill a frame-number gap.
 ///
 /// The byte count includes live coded planes, pending picture arrays, stored
 /// reference motion data and buffers set to coexist with them at each
 /// checkpoint. It does not bound all allocations: parameter sets, building
-/// reference lists and field views, variable slice storage and output cropping
-/// or field assembly require additional checks.
+/// reference lists and field views, variable slice storage and interlaced output
+/// cropping or field assembly require additional checks.
 pub struct PictureLimitedDecoder {
     inner: MacroblockLimitedDecoder,
 }
@@ -737,7 +758,10 @@ impl Decoder {
                         };
                         self.live_picture_storage()?
                             .checked_add(picture.frame.reference_copy_bytes()?)?
-                            .checked_add(field_motion_copy)
+                            .checked_add(field_motion_copy)?
+                            // Conservatively retain the coded planes, reference copy and every
+                            // crop destination together, before replacing any coded plane.
+                            .checked_add(picture.progressive_crop_storage_bytes()?)
                     })
             }
             _ => true,
@@ -2448,7 +2472,7 @@ pub(crate) fn finish_output(
         let chroma_h = display_h >> sy;
         let (cx0, cy0) = (x0 / 2, y0 >> sy);
 
-        if x0 == 0 && y0 == 0 && coded_w == display_w {
+        if !ps.crop_requires_copy(coded_w) {
             // Bottom crop only: the display rows are a prefix of the planes
             ps.frame.y.truncate(display_w * display_h * bps);
             ps.frame.u.truncate(chroma_w * chroma_h * bps);
@@ -3056,6 +3080,90 @@ mod tests {
         let decoded: Vec<u8> = frame.y.into_iter().chain(frame.u).chain(frame.v).collect();
         assert_eq!(decoded.as_slice(), expected);
         assert!(exact.inner.decoder.dpb.picture_storage_bytes().unwrap() >= expected.len());
+    }
+
+    #[test]
+    fn picture_storage_precharges_progressive_crop_destinations() {
+        let nals = parse_annex_b(include_bytes!("../testdata/crop_left_top.h264"));
+        let mut picture_starts = nals.iter().enumerate().filter(|(_, nal)| {
+            matches!(
+                nal.nal_unit_type,
+                NalUnitType::Slice | NalUnitType::SliceIdr
+            ) && BitstreamReader::new(&nal.rbsp).read_ue() == Ok(0)
+        });
+        picture_starts.next().expect("first picture");
+        let (next_index, next_slice) = picture_starts.next().expect("second picture");
+        let setup = |limit| {
+            let mut bounded = PictureLimitedDecoder::new(usize::MAX, limit);
+            for nal in &nals[..next_index] {
+                assert!(bounded.decode_nal(nal).unwrap().is_none());
+            }
+            bounded
+        };
+
+        let mut unlimited = setup(usize::MAX);
+        let pending = unlimited
+            .inner
+            .decoder
+            .pending
+            .as_mut()
+            .expect("first picture");
+        let crop_bytes = 104 * 64 * 3 / 2;
+        assert_eq!(pending.progressive_crop_storage_bytes(), Some(crop_bytes));
+
+        // A bottom-only crop truncates the coded planes without allocating destination planes.
+        let original_window = (pending.crop_x, pending.crop_y, pending.frame.width);
+        pending.crop_x = 0;
+        pending.crop_y = 0;
+        pending.frame.width = pending.mb_width * 16;
+        assert_eq!(pending.progressive_crop_storage_bytes(), Some(0));
+        (pending.crop_x, pending.crop_y, pending.frame.width) = original_window;
+
+        let required = unlimited.inner.decoder.live_picture_storage().unwrap()
+            + unlimited
+                .inner
+                .decoder
+                .pending
+                .as_ref()
+                .unwrap()
+                .frame
+                .reference_copy_bytes()
+                .unwrap()
+            + crop_bytes;
+        let refusal = PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: required - 1,
+        };
+        let mut one_less = setup(required - 1);
+        assert!(matches!(
+            one_less.flush(),
+            Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal
+        ));
+        assert!(one_less.inner.decoder.pending.is_some());
+        assert_eq!(one_less.inner.decoder.dpb.picture_storage_bytes(), Some(0));
+
+        let mut next_picture = setup(required - 1);
+        assert!(matches!(
+            next_picture.decode_nal(next_slice),
+            Err(PictureLimitedDecodeError::PictureStorage(error)) if error == refusal
+        ));
+        assert!(next_picture.inner.decoder.pending.is_some());
+        assert_eq!(
+            next_picture.inner.decoder.dpb.picture_storage_bytes(),
+            Some(0)
+        );
+
+        let mut legacy = Decoder::new();
+        for nal in &nals[..next_index] {
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        let legacy = legacy.flush().expect("legacy crop output");
+        let bounded = setup(required)
+            .flush()
+            .unwrap()
+            .expect("crop at the exact limit");
+        assert_eq!((bounded.width, bounded.height), (104, 64));
+        assert!(bounded.y == legacy.y && bounded.u == legacy.u && bounded.v == legacy.v);
     }
 
     #[test]
