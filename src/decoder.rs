@@ -1149,12 +1149,25 @@ fn store_parameter_set_with_storage(
     nal: &NalUnit,
     mut storage: Option<&mut PictureStorageBudget>,
 ) -> Result<(), DecodeError> {
+    // The PPS peek and parse use separate reader lifetimes.
+    let reader_bytes = BitstreamReader::padded_storage_bytes(nal.rbsp.len());
+    if storage
+        .as_deref_mut()
+        .is_some_and(|storage| !storage.admit(reader_bytes))
+    {
+        return Ok(());
+    }
+
     match nal.nal_unit_type {
         NalUnitType::Sps => {
             let sps = if let Some(storage) = storage.as_deref_mut() {
                 parse_sps_with_offset_admission(
                     &nal.rbsp,
-                    Some(&mut |count| storage.admit(count.checked_mul(size_of::<i32>()))),
+                    Some(&mut |count| {
+                        storage.admit(reader_bytes.and_then(|reader| {
+                            reader.checked_add(count.checked_mul(size_of::<i32>())?)
+                        }))
+                    }),
                 )?
             } else {
                 parse_sps(&nal.rbsp)?

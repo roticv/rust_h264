@@ -20,11 +20,17 @@ pub struct BitstreamReader {
 const PADDING: usize = 128;
 
 impl BitstreamReader {
+    pub(crate) fn padded_storage_bytes(rbsp_len: usize) -> Option<usize> {
+        rbsp_len.checked_add(PADDING)
+    }
+
     pub fn new(rbsp: &[u8]) -> Self {
         let data_len = rbsp.len();
-        let mut data = Vec::with_capacity(data_len + PADDING);
+        let padded_len = Self::padded_storage_bytes(data_len)
+            .expect("a slice plus reader padding fits in usize");
+        let mut data = Vec::with_capacity(padded_len);
         data.extend_from_slice(rbsp);
-        data.resize(data_len + PADDING, 0);
+        data.resize(padded_len, 0);
         Self {
             data,
             data_len,
