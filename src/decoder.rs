@@ -1036,7 +1036,7 @@ impl Decoder {
         // run_slice always leaves a picture (on failure, the MBs decoded
         // before the error), a new one when none was pending
         self.events.started_picture = pending.is_none();
-        match run_slice_with_deblock_growth(&plan, pending, None, slice_deblock_growth) {
+        match run_slice_with_deblock_growth(&plan, &nal.rbsp, pending, None, slice_deblock_growth) {
             Ok(ps) => {
                 self.pending = Some(ps);
                 Ok(())
@@ -1131,8 +1131,7 @@ pub(crate) struct SlicePlan {
     pub(crate) header: SliceHeader,
     pub(crate) nal_unit_type: NalUnitType,
     pub(crate) nal_ref_idc: u8,
-    /// Slice RBSP (header + data); the MB loop resumes at `header_end`.
-    pub(crate) rbsp: Vec<u8>,
+    /// Where the MB loop resumes in the slice RBSP after the header.
     pub(crate) header_end: (usize, u8),
     pub(crate) current_poc: i32,
     pub(crate) ref_pic_list: Vec<Arc<DecodedPicture>>,
@@ -1581,7 +1580,6 @@ fn prepare_slice_with_gap_admission(
         header,
         nal_unit_type: nal.nal_unit_type,
         nal_ref_idc: nal.nal_ref_idc,
-        rbsp: nal.rbsp.to_vec(),
         current_poc,
         ref_pic_list,
         ref_pic_list_l0: _ref_pic_list_l0,
@@ -1622,10 +1620,11 @@ pub(crate) struct SliceFailure {
 #[cfg(feature = "std")]
 pub(crate) fn run_slice(
     plan: &SlicePlan,
+    rbsp: &[u8],
     pending: Option<PictureState>,
     sync: Option<&mut RowSync>,
 ) -> Result<PictureState, SliceFailure> {
-    run_slice_with_deblock_growth(plan, pending, sync, 0)
+    run_slice_with_deblock_growth(plan, rbsp, pending, sync, 0)
 }
 
 fn next_slice_id(continued: Option<&PictureState>) -> u16 {
@@ -1637,21 +1636,23 @@ fn next_slice_id(continued: Option<&PictureState>) -> u16 {
 
 fn run_slice_with_deblock_growth(
     plan: &SlicePlan,
+    rbsp: &[u8],
     pending: Option<PictureState>,
     sync: Option<&mut RowSync>,
     slice_deblock_growth: usize,
 ) -> Result<PictureState, SliceFailure> {
     // The slice decoder is compiled once per sample type
     if plan.sps.bit_depth_luma_minus8 == 2 {
-        run_slice_px::<u16>(plan, pending, sync, slice_deblock_growth)
+        run_slice_px::<u16>(plan, rbsp, pending, sync, slice_deblock_growth)
     } else {
-        run_slice_px::<u8>(plan, pending, sync, slice_deblock_growth)
+        run_slice_px::<u8>(plan, rbsp, pending, sync, slice_deblock_growth)
     }
 }
 
 /// [`run_slice`] for samples of type `P`.
 fn run_slice_px<P: Pixel>(
     plan: &SlicePlan,
+    rbsp: &[u8],
     mut pending: Option<PictureState>,
     mut sync: Option<&mut RowSync>,
     slice_deblock_growth: usize,
@@ -1663,7 +1664,6 @@ fn run_slice_px<P: Pixel>(
     let header = &plan.header;
     let sps: &Sps = &plan.sps;
     let pps: &Pps = &plan.pps;
-    let rbsp: &[u8] = &plan.rbsp;
     let mut reader = BitstreamReader::new(rbsp);
     reader.set_position(plan.header_end);
     let is_field_pic = header.field_pic_flag;
