@@ -91,7 +91,8 @@ struct PictureIdentity {
 /// and the padded readers used to inspect and decode each IDR slice.
 /// Replacement admits both old and new parameter payloads while they coexist. Arc headers,
 /// map nodes and allocator overhead are outside the byte count.
-/// The budgets do not cover every allocation or all decoder work.
+/// Finalization returns its output without building a reference picture: no later picture
+/// in this profile can use one. The budgets do not cover every allocation or all decoder work.
 pub struct ProgressiveIdrDecoder {
     inner: InputLimitedDecoder,
     picture: Option<PictureIdentity>,
@@ -160,10 +161,29 @@ impl ProgressiveIdrDecoder {
     /// Finalize the one picture, if present and no limit or mode refusal occurred.
     pub fn flush(&mut self) -> Result<Option<Frame>, ProgressiveIdrDecodeError> {
         self.mode_status()?;
+        self.inner
+            .admission_status()
+            .map_err(ProgressiveIdrDecodeError::Decode)?;
+        let state = &mut self.inner.inner.inner;
+        if let Some(picture) = &state.decoder.pending {
+            if state.budget.reserve(picture.mb_slice_id.len()) {
+                state.budget.admit_picture_storage(|| {
+                    state
+                        .decoder
+                        .live_picture_storage()?
+                        .checked_add(picture.progressive_crop_storage_bytes()?)
+                });
+            }
+        }
+        self.inner
+            .admission_status()
+            .map_err(ProgressiveIdrDecodeError::Decode)?;
         let frame = self
             .inner
-            .flush()
-            .map_err(ProgressiveIdrDecodeError::Decode)?;
+            .inner
+            .inner
+            .decoder
+            .finish_single_progressive_output();
         self.finished |= frame.is_some();
         Ok(frame)
     }
@@ -306,7 +326,138 @@ mod tests {
                 && bounded_frame.u == legacy_frame.u
                 && bounded_frame.v == legacy_frame.v
         );
+        assert_eq!(
+            (
+                bounded_frame.pic_order_cnt,
+                bounded_frame.chroma_format,
+                bounded_frame.bit_depth
+            ),
+            (
+                legacy_frame.pic_order_cnt,
+                legacy_frame.chroma_format,
+                legacy_frame.bit_depth
+            )
+        );
+        assert_eq!(
+            bounded
+                .inner
+                .inner
+                .inner
+                .decoder
+                .dpb
+                .picture_storage_bytes(),
+            Some(0)
+        );
+        assert!(legacy.dpb.picture_storage_bytes().unwrap() > 0);
         assert!(bounded.flush().unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_progressive_idr_reserves_only_output_storage_at_cropped_flush() {
+        use super::super::{
+            MacroblockDecodeError, MacroblockLimitExceeded, PictureLimitedDecodeError,
+            PictureStorageLimitExceeded,
+        };
+
+        let nals = parse_annex_b(include_bytes!("../../testdata/crop_left_top.h264"));
+        let mut starts = nals.iter().enumerate().filter(|(_, nal)| {
+            matches!(
+                nal.nal_unit_type,
+                NalUnitType::Slice | NalUnitType::SliceIdr
+            ) && BitstreamReader::new(&nal.rbsp).read_ue() == Ok(0)
+        });
+        let (_, first) = starts.next().expect("first picture");
+        assert_eq!(first.nal_unit_type, NalUnitType::SliceIdr);
+        let (next, _) = starts.next().expect("next picture");
+        let primary = &nals[..next];
+        let setup = || {
+            let bytes = primary.iter().map(|nal| nal.rbsp.len()).sum();
+            let mut bounded =
+                ProgressiveIdrDecoder::new(usize::MAX, usize::MAX, primary.len(), bytes);
+            for nal in primary {
+                bounded.decode_nal(nal).unwrap();
+            }
+            bounded
+        };
+
+        // Set the cap after the feed so the assertion isolates finalization from slice admission.
+        let mut exact = setup();
+        let state = &mut exact.inner.inner.inner;
+        let pending = state
+            .decoder
+            .pending
+            .as_ref()
+            .expect("pending cropped picture");
+        let crop_bytes = 104 * 64 * 3 / 2;
+        assert_eq!(pending.progressive_crop_storage_bytes(), Some(crop_bytes));
+        let visits = pending.mb_slice_id.len();
+        let storage = state.budget.picture_storage.as_mut().unwrap();
+        let required = state.decoder.live_picture_storage().unwrap()
+            + storage.parameter_set_bytes.unwrap()
+            + crop_bytes;
+        storage.limit = required;
+        state.budget.remaining = visits;
+        let frame = exact
+            .flush()
+            .unwrap()
+            .expect("crop fits at the exact output peak");
+        assert_eq!((frame.width, frame.height), (104, 64));
+        assert_eq!(exact.inner.inner.inner.budget.remaining, 0);
+        assert!(exact.flush().unwrap().is_none());
+
+        let mut legacy = Decoder::new();
+        for nal in primary {
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        let legacy_frame = legacy.flush().expect("legacy crop");
+        assert_eq!(
+            (frame.pic_order_cnt, frame.chroma_format, frame.bit_depth),
+            (
+                legacy_frame.pic_order_cnt,
+                legacy_frame.chroma_format,
+                legacy_frame.bit_depth
+            )
+        );
+        assert_eq!(
+            (frame.y, frame.u, frame.v),
+            (legacy_frame.y, legacy_frame.u, legacy_frame.v)
+        );
+
+        let mut short = setup();
+        short
+            .inner
+            .inner
+            .inner
+            .budget
+            .picture_storage
+            .as_mut()
+            .unwrap()
+            .limit = required - 1;
+        let refusal = PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: required - 1,
+        };
+        assert_eq!(storage_refusal(short.flush()), Some(refusal));
+        assert!(short.inner.inner.inner.decoder.pending.is_some());
+        assert_eq!(
+            short.inner.inner.inner.decoder.dpb.picture_storage_bytes(),
+            Some(0)
+        );
+        assert_eq!(storage_refusal(short.flush()), Some(refusal));
+
+        let mut work_short = setup();
+        work_short.inner.inner.inner.budget.remaining = visits - 1;
+        for _ in 0..2 {
+            assert!(matches!(
+                work_short.flush(),
+                Err(ProgressiveIdrDecodeError::Decode(InputLimitedDecodeError::Decode(
+                    PictureLimitedDecodeError::Decode(MacroblockDecodeError::Limit(
+                        MacroblockLimitExceeded { required, remaining },
+                    )),
+                ))) if required == visits && remaining == visits - 1
+            ));
+        }
+        assert!(work_short.inner.inner.inner.decoder.pending.is_some());
     }
 
     fn padded_reader_bytes(nal: &NalUnit) -> usize {

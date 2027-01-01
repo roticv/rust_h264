@@ -984,6 +984,17 @@ impl Decoder {
         frame
     }
 
+    /// Finalize the one picture after progressive IDR output admission. No subsequent
+    /// picture can need these deblocked planes or motion data as a reference.
+    fn finish_single_progressive_output(&mut self) -> Option<Frame> {
+        debug_assert!(self.pending_field.is_none());
+        self.deferred_error = None;
+        let mut picture = self.pending.take()?;
+        debug_assert!(!picture.field_pic_flag && !picture.mbaff_frame_flag);
+        deblock_picture(&mut picture);
+        finish_output(picture, &mut self.pending_field)
+    }
+
     /// Take the picture events of the last call: whether it finalized a
     /// picture (and whether that was a field) and whether it started one.
     pub(crate) fn take_picture_events(&mut self) -> PictureEvents {
