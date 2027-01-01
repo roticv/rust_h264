@@ -87,7 +87,8 @@ struct PictureIdentity {
 /// same picture. A mode refusal stops decoding permanently, including on flush.
 /// This excludes inter-picture prediction and field assembly from the admitted profile.
 /// The picture storage ceiling includes retained SPS and PPS values, the padded readers
-/// used to parse those parameter sets, and the SPS offset buffer while the reader is live.
+/// used to parse those parameter sets, the SPS offset buffer while its reader is live,
+/// and the padded readers used to inspect and decode each IDR slice.
 /// Replacement admits both old and new parameter payloads while they coexist. Arc headers,
 /// map nodes and allocator overhead are outside the byte count.
 /// The budgets do not cover every allocation or all decoder work.
@@ -135,6 +136,10 @@ impl ProgressiveIdrDecoder {
         self.inner
             .admit_nal(nal)
             .map_err(ProgressiveIdrDecodeError::Decode)?;
+        if nal.nal_unit_type == NalUnitType::SliceIdr {
+            self.admit_slice_reader(nal)
+                .map_err(ProgressiveIdrDecodeError::Decode)?;
+        }
         let identity = self.admit_mode(nal).map_err(|error| {
             self.refusal = Some(error);
             ProgressiveIdrDecodeError::Mode(error)
@@ -161,6 +166,15 @@ impl ProgressiveIdrDecoder {
             .map_err(ProgressiveIdrDecodeError::Decode)?;
         self.finished |= frame.is_some();
         Ok(frame)
+    }
+
+    fn admit_slice_reader(&mut self, nal: &NalUnit) -> Result<(), InputLimitedDecodeError> {
+        let state = &mut self.inner.inner.inner;
+        let required = state.decoder.live_picture_storage().and_then(|live| {
+            live.checked_add(BitstreamReader::padded_storage_bytes(nal.rbsp.len())?)
+        });
+        state.budget.admit_picture_storage(|| required);
+        self.inner.admission_status()
     }
 
     fn mode_status(&self) -> Result<(), ProgressiveIdrDecodeError> {
@@ -210,6 +224,7 @@ impl ProgressiveIdrDecoder {
             return Err(Mode::NonIntraSlice);
         }
         let pps_id = reader.read_ue().map_err(|_| Mode::InvalidSliceHeader)?;
+        drop(reader);
         let decoder = &self.inner.inner.inner.decoder;
         let pps = decoder
             .pps_table
@@ -251,6 +266,7 @@ mod tests {
     use super::*;
     use crate::decoder::Decoder;
     use crate::nal::parse_annex_b;
+    use alloc::vec::Vec;
 
     const MULTISLICE_IDR: &[u8] = include_bytes!("../../testdata/ms_cabac_i4_test.h264");
     const PROGRESSIVE_P_STREAM: &[u8] = include_bytes!("../../testdata/ms_cavlc_p_test.h264");
@@ -388,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_progressive_idr_adds_parameter_sets_to_the_first_picture_charge() {
+    fn bounded_progressive_idr_adds_parameter_sets_and_reader_to_the_first_picture_charge() {
         let nals = parse_annex_b(MULTISLICE_IDR);
         let first = nals
             .iter()
@@ -423,7 +439,8 @@ mod tests {
         else {
             panic!("the ordinary first slice must need picture storage");
         };
-        let required = parameters + picture_charge.required.unwrap();
+        let reader = padded_reader_bytes(&nals[first]);
+        let required = parameters + picture_charge.required.unwrap() + reader;
         let capped = |limit| {
             let mut decoder = ProgressiveIdrDecoder::new(
                 128,
@@ -436,6 +453,19 @@ mod tests {
             }
             decoder
         };
+
+        let reader_peak = parameters + reader;
+        let mut header_short = capped(reader_peak - 1);
+        let header_refusal = super::super::PictureStorageLimitExceeded {
+            required: Some(reader_peak),
+            limit: reader_peak - 1,
+        };
+        assert_eq!(
+            storage_refusal(header_short.decode_nal(&nals[first])),
+            Some(header_refusal)
+        );
+        assert!(header_short.picture.is_none());
+        assert_eq!(storage_refusal(header_short.flush()), Some(header_refusal));
 
         let mut one_short = capped(required - 1);
         let refusal = super::super::PictureStorageLimitExceeded {
@@ -452,6 +482,86 @@ mod tests {
         let mut exact = capped(required);
         exact.decode_nal(&nals[first]).unwrap();
         assert!(exact.inner.inner.inner.decoder.pending.is_some());
+    }
+
+    #[test]
+    fn bounded_progressive_idr_charges_reader_with_continuation_metadata_growth() {
+        let nals = parse_annex_b(MULTISLICE_IDR);
+        let slices: Vec<_> = nals
+            .iter()
+            .enumerate()
+            .filter(|(_, nal)| nal.nal_unit_type == NalUnitType::SliceIdr)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(slices.len(), 4);
+        let next = slices[1];
+        // Narrow the test's private limit after the first slice to measure the
+        // continuation checkpoint independently of the first-slice peak.
+        let prepared = || {
+            let mut decoder = decoder_for(&nals);
+            for nal in &nals[..next] {
+                decoder.decode_nal(nal).unwrap();
+            }
+            decoder
+        };
+        let mut exact = prepared();
+        let state = &mut exact.inner.inner.inner;
+        assert_eq!(
+            state
+                .decoder
+                .pending
+                .as_ref()
+                .unwrap()
+                .slice_deblock
+                .capacity(),
+            1
+        );
+        let storage = state.budget.picture_storage.as_mut().unwrap();
+        let required = state.decoder.live_picture_storage().unwrap()
+            + storage.parameter_set_bytes.unwrap()
+            + 2 * core::mem::size_of::<crate::deblock::SliceDeblock>()
+            + padded_reader_bytes(&nals[next]);
+        storage.limit = required;
+        exact.decode_nal(&nals[next]).unwrap();
+        exact
+            .inner
+            .inner
+            .inner
+            .budget
+            .picture_storage
+            .as_mut()
+            .unwrap()
+            .limit = 256 * 1024;
+        for nal in &nals[next + 1..] {
+            exact.decode_nal(nal).unwrap();
+        }
+        let mut legacy = Decoder::new();
+        for nal in &nals {
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        let accepted = exact.flush().unwrap().expect("bounded picture");
+        let baseline = legacy.flush().expect("legacy picture");
+        assert!(accepted.y == baseline.y && accepted.u == baseline.u && accepted.v == baseline.v);
+
+        let mut short = prepared();
+        short
+            .inner
+            .inner
+            .inner
+            .budget
+            .picture_storage
+            .as_mut()
+            .unwrap()
+            .limit = required - 1;
+        let refusal = super::super::PictureStorageLimitExceeded {
+            required: Some(required),
+            limit: required - 1,
+        };
+        assert_eq!(
+            storage_refusal(short.decode_nal(&nals[next])),
+            Some(refusal)
+        );
+        assert_eq!(storage_refusal(short.flush()), Some(refusal));
     }
 
     fn storage_refusal<T>(

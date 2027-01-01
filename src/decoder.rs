@@ -842,8 +842,7 @@ impl Decoder {
                     return (None, Ok(()));
                 }
                 // Peek at first_mb_in_slice to detect new vs continuation slice
-                let mut peek = BitstreamReader::new(&nal.rbsp);
-                let first_mb = peek.read_ue().unwrap_or(0);
+                let first_mb = BitstreamReader::new(&nal.rbsp).read_ue().unwrap_or(0);
 
                 // Check if this is a new picture: first_mb==0 means first
                 // slice of a new picture. Continuation slices (first_mb > 0)
@@ -1042,6 +1041,13 @@ impl Decoder {
             if !budget.reserve(plan.total_mbs) {
                 return Ok(());
             }
+            let progressive_reader_bytes = budget
+                .picture_storage
+                .as_ref()
+                .filter(|storage| storage.parameter_set_bytes.is_some())
+                .map_or(Some(0), |_| {
+                    BitstreamReader::padded_storage_bytes(nal.rbsp.len())
+                });
             if !budget.admit_picture_storage(|| {
                 let continued = self.pending.as_ref().filter(|picture| plan.reuses(picture));
                 let bytes = self
@@ -1061,10 +1067,13 @@ impl Decoder {
                         .min(usize::from(deblock::MB_NOT_DECODED));
                 }
                 // The old buffer remains live until its records have been copied.
-                bytes.checked_add(additional)?.checked_add(
-                    slice_deblock_growth
-                        .checked_mul(core::mem::size_of::<deblock::SliceDeblock>())?,
-                )
+                bytes
+                    .checked_add(additional)?
+                    .checked_add(progressive_reader_bytes?)?
+                    .checked_add(
+                        slice_deblock_growth
+                            .checked_mul(core::mem::size_of::<deblock::SliceDeblock>())?,
+                    )
             }) {
                 return Ok(());
             }
@@ -1344,8 +1353,8 @@ pub(crate) fn is_redundant_slice(
     pps_table: &BTreeMap<u32, Arc<Pps>>,
     nal: &NalUnit,
 ) -> bool {
-    let mut peek = BitstreamReader::new(&nal.rbsp);
     let pps_id = (|| {
+        let mut peek = BitstreamReader::new(&nal.rbsp);
         peek.read_ue()?;
         peek.read_ue()?;
         peek.read_ue()
@@ -1412,6 +1421,8 @@ fn prepare_slice_with_gap_admission(
 
     let (header, reader) =
         parse_slice_header(&nal.rbsp, sps, pps, nal.nal_unit_type, nal.nal_ref_idc)?;
+    let header_end = reader.position();
+    drop(reader);
 
     if header.slice_type != SliceType::I
         && header.slice_type != SliceType::P
@@ -1664,7 +1675,7 @@ fn prepare_slice_with_gap_admission(
     Ok(Some(SlicePlan {
         sps: Arc::clone(sps),
         pps: Arc::clone(pps),
-        header_end: reader.position(),
+        header_end,
         header,
         nal_unit_type: nal.nal_unit_type,
         nal_ref_idc: nal.nal_ref_idc,
