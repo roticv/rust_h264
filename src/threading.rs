@@ -54,10 +54,16 @@ use crate::sps::Sps;
 
 type WorkerResult = Result<PictureState, DecodeError>;
 
+/// A slice the worker may read after the caller has released its NAL.
+struct QueuedSlice {
+    plan: SlicePlan,
+    rbsp: Vec<u8>,
+}
+
 /// Picture currently accumulating slices on the coordinator.
 struct OpenPicture<M> {
     seq: u64,
-    slices: Vec<SlicePlan>,
+    slices: Vec<QueuedSlice>,
     /// Metadata of the slice that started the picture.
     meta: M,
 }
@@ -275,7 +281,7 @@ impl<M> ThreadedDecoder<M> {
                                 .open
                                 .as_ref()
                                 .and_then(|open| open.slices.first())
-                                .is_some_and(|first| first.layout() != plan.layout()) => {}
+                                .is_some_and(|first| first.plan.layout() != plan.layout()) => {}
                     Ok(plan) => {
                         if self.open.is_none() {
                             let seq = self.next_seq;
@@ -286,7 +292,10 @@ impl<M> ThreadedDecoder<M> {
                                 meta,
                             });
                         }
-                        self.open.as_mut().unwrap().slices.push(plan);
+                        self.open.as_mut().unwrap().slices.push(QueuedSlice {
+                            plan,
+                            rbsp: nal.rbsp.to_vec(),
+                        });
                     }
                     // The serial decoder swallows a failed continuation slice
                     // when it already holds part of the picture.
@@ -350,6 +359,7 @@ impl<M> ThreadedDecoder<M> {
             return false;
         };
 
+        let (first, last) = (&first.plan, &last.plan);
         // The DPB picture is created now, empty, and filled by the worker.
         // Geometry comes from the slice that creates the PictureState, the
         // rest from the last slice, as in the serial decoder's finalize.
@@ -544,8 +554,11 @@ fn first_mb_index(plan: &SlicePlan) -> usize {
 
 /// Worker side: decode every slice of one picture, deblocking and publishing
 /// rows as they become final, then complete the shared picture.
-fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
-    let starts: Vec<usize> = slices.iter().map(first_mb_index).collect();
+fn run_picture(slices: Vec<QueuedSlice>, writer: PictureWriter) -> WorkerResult {
+    let starts: Vec<usize> = slices
+        .iter()
+        .map(|slice| first_mb_index(&slice.plan))
+        .collect();
     let mut sync = RowSync {
         writer,
         next_unit: 0,
@@ -553,13 +566,13 @@ fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
     };
     let mut pending: Option<PictureState> = None;
     let mut first_error: Option<DecodeError> = None;
-    for (k, plan) in slices.iter().enumerate() {
+    for (k, slice) in slices.iter().enumerate() {
         // Rows a later slice may still write must not be deblocked or
         // published yet.
         sync.limit_mb = starts[k + 1..].iter().copied().min().unwrap_or(usize::MAX);
         // As in the serial decoder, a failed slice keeps the MBs it decoded
         // before the error, and the picture carries on.
-        match run_slice(plan, pending.take(), Some(&mut sync)) {
+        match run_slice(&slice.plan, &slice.rbsp, pending.take(), Some(&mut sync)) {
             Ok(ps) => pending = Some(ps),
             Err(failure) => {
                 pending = Some(*failure.state);
@@ -656,6 +669,22 @@ mod tests {
             let threaded = decode_threaded(&nals, threads);
             assert_same(&path.display().to_string(), &serial, &threaded);
         }
+    }
+
+    #[test]
+    fn threaded_multislice_picture_outlives_caller_payloads() {
+        let fixture = include_bytes!("../testdata/ms_cabac_i4_test.h264");
+        let expected = decode_serial(&parse_annex_b(fixture));
+        assert_eq!(expected.len(), 1);
+        let mut decoder = ThreadedDecoder::new(2);
+        {
+            let input = fixture.to_vec();
+            for nal in parse_annex_b(&input) {
+                assert!(decoder.decode_nal(&nal).unwrap().is_empty());
+            }
+        }
+        assert_eq!(decoder.open.as_ref().unwrap().slices.len(), 4);
+        assert_same("four-slice CABAC picture", &expected, &decoder.flush());
     }
 
     #[test]

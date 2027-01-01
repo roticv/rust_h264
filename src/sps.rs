@@ -293,6 +293,13 @@ fn is_high_profile(profile_idc: u8) -> bool {
 
 /// Parse an SPS from RBSP data (NAL header byte already stripped).
 pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, &'static str> {
+    parse_sps_with_offset_admission(rbsp, None)
+}
+
+pub(crate) fn parse_sps_with_offset_admission(
+    rbsp: &[u8],
+    admit_offsets: Option<&mut dyn FnMut(usize) -> bool>,
+) -> Result<Sps, &'static str> {
     let mut r = BitstreamReader::new(rbsp);
 
     let profile_idc = r.read_bits(8)? as u8;
@@ -377,6 +384,13 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, &'static str> {
         num_ref_frames_in_pic_order_cnt_cycle = r.read_ue()?;
         if num_ref_frames_in_pic_order_cnt_cycle > 255 {
             return Err("num_ref_frames_in_pic_order_cnt_cycle out of range");
+        }
+        if let Some(admit_offsets) = admit_offsets {
+            let count = num_ref_frames_in_pic_order_cnt_cycle as usize;
+            if !admit_offsets(count) {
+                return Err("SPS offset storage limit exceeded");
+            }
+            offset_for_ref_frame = Vec::with_capacity(count);
         }
         for _ in 0..num_ref_frames_in_pic_order_cnt_cycle {
             offset_for_ref_frame.push(r.read_se()?);
