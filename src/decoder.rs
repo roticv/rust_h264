@@ -19,6 +19,11 @@ use crate::slice::{parse_slice_header, SliceHeader, SliceType, MMCO_DIFF_BITS};
 use crate::slice_context::{SliceContext, SliceParams};
 use crate::sps::{parse_sps, Sps};
 
+mod progressive_idr;
+pub use progressive_idr::{
+    ProgressiveIdrDecodeError, ProgressiveIdrDecoder, ProgressiveIdrModeError,
+};
+
 /// Chroma sampling of a [`Frame`]'s U and V planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChromaFormat {
@@ -682,6 +687,13 @@ impl InputLimitedDecoder {
     /// Admit and decode one NAL. The first budget refusal permanently stops
     /// decoding and is returned by later calls.
     pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Option<Frame>, InputLimitedDecodeError> {
+        self.admit_nal(nal)?;
+        self.inner
+            .decode_nal(nal)
+            .map_err(InputLimitedDecodeError::Decode)
+    }
+
+    fn admit_nal(&mut self, nal: &NalUnit) -> Result<(), InputLimitedDecodeError> {
         self.admission_status()?;
         let required = nal.rbsp.len();
         match (
@@ -691,9 +703,7 @@ impl InputLimitedDecoder {
             (Some(nals), Some(bytes)) => {
                 self.remaining_nals = nals;
                 self.remaining_rbsp_bytes = bytes;
-                self.inner
-                    .decode_nal(nal)
-                    .map_err(InputLimitedDecodeError::Decode)
+                Ok(())
             }
             _ => {
                 let error = NalInputLimitExceeded {

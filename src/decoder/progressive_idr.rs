@@ -1,0 +1,349 @@
+use super::{Frame, InputLimitedDecodeError, InputLimitedDecoder};
+use crate::bitstream::BitstreamReader;
+use crate::nal::{NalUnit, NalUnitType};
+use crate::slice::{parse_slice_header, SliceType};
+
+/// Why an input was refused by the progressive single-IDR decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProgressiveIdrModeError {
+    /// A coded slice was not an IDR or used data partitioning.
+    NonIdrSlice,
+    /// An IDR slice was not intra-coded.
+    NonIntraSlice,
+    /// The SPS selected by the slice allows interlaced pictures.
+    InterlacedSequence,
+    /// The slice header or its referenced parameter sets could not be read.
+    InvalidSliceHeader,
+    /// The first coded slice does not start the picture.
+    MissingFirstSlice,
+    /// The slice starts another picture or disagrees with the admitted picture's identity.
+    AdditionalPicture,
+    /// Parameter sets cannot change after the picture begins.
+    LateParameterSet,
+    /// This mode has no rule for the supplied NAL kind.
+    UnsupportedNal,
+}
+
+impl core::fmt::Display for ProgressiveIdrModeError {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.write_str(match self {
+            Self::NonIdrSlice => "expected an IDR slice",
+            Self::NonIntraSlice => "expected an intra-coded IDR slice",
+            Self::InterlacedSequence => "the selected sequence is interlaced",
+            Self::InvalidSliceHeader => "the slice header or its parameter sets are invalid",
+            Self::MissingFirstSlice => "the first slice does not start the picture",
+            Self::AdditionalPicture => "the input contains more than one picture",
+            Self::LateParameterSet => "parameter sets follow the start of the picture",
+            Self::UnsupportedNal => "unsupported NAL in a progressive IDR picture",
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ProgressiveIdrModeError {}
+
+/// A mode refusal or an ordinary error from the bounded sequential decoder.
+#[derive(Debug)]
+pub enum ProgressiveIdrDecodeError {
+    /// The NAL or picture could not be decoded within the supplied limits.
+    Decode(InputLimitedDecodeError),
+    /// The NAL does not belong to the supported picture profile.
+    Mode(ProgressiveIdrModeError),
+}
+
+impl core::fmt::Display for ProgressiveIdrDecodeError {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Decode(error) => core::fmt::Display::fmt(error, out),
+            Self::Mode(error) => core::fmt::Display::fmt(error, out),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ProgressiveIdrDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::Mode(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PictureIdentity {
+    pps: u32,
+    frame_num: u32,
+    idr_pic_id: Option<u32>,
+    pic_order_cnt_lsb: u32,
+    delta_pic_order_cnt_bottom: i32,
+    delta_pic_order_cnt: [i32; 2],
+}
+
+/// Bounded sequential decoding restricted to one progressive, intra-coded IDR picture.
+///
+/// Supply its parameter sets before the first slice. Continuations must identify the
+/// same picture. A mode refusal stops decoding permanently, including on flush.
+/// This excludes inter-picture prediction and field assembly from the admitted profile.
+/// The inherited budgets still do not cover every allocation or all decoder work.
+pub struct ProgressiveIdrDecoder {
+    inner: InputLimitedDecoder,
+    picture: Option<PictureIdentity>,
+    finished: bool,
+    refusal: Option<ProgressiveIdrModeError>,
+}
+
+impl ProgressiveIdrDecoder {
+    /// Use the same input, tracked picture storage and macroblock ceilings as
+    /// [InputLimitedDecoder::new].
+    pub fn new(
+        max_macroblock_visits: usize,
+        max_picture_storage_bytes: usize,
+        max_nals: usize,
+        max_rbsp_bytes: usize,
+    ) -> Self {
+        Self {
+            inner: InputLimitedDecoder::new(
+                max_macroblock_visits,
+                max_picture_storage_bytes,
+                max_nals,
+                max_rbsp_bytes,
+            ),
+            picture: None,
+            finished: false,
+            refusal: None,
+        }
+    }
+
+    /// Admit and decode one NAL. The accepted picture is only returned by [Self::flush].
+    pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<(), ProgressiveIdrDecodeError> {
+        self.mode_status()?;
+        self.inner
+            .admit_nal(nal)
+            .map_err(ProgressiveIdrDecodeError::Decode)?;
+        let identity = self.admit_mode(nal).map_err(|error| {
+            self.refusal = Some(error);
+            ProgressiveIdrDecodeError::Mode(error)
+        })?;
+        if let Some(identity) = identity {
+            self.picture = Some(identity);
+        }
+        let frame = self
+            .inner
+            .inner
+            .decode_nal(nal)
+            .map_err(InputLimitedDecodeError::Decode)
+            .map_err(ProgressiveIdrDecodeError::Decode)?;
+        debug_assert!(frame.is_none());
+        Ok(())
+    }
+
+    /// Finalize the one picture, if present and no limit or mode refusal occurred.
+    pub fn flush(&mut self) -> Result<Option<Frame>, ProgressiveIdrDecodeError> {
+        self.mode_status()?;
+        let frame = self
+            .inner
+            .flush()
+            .map_err(ProgressiveIdrDecodeError::Decode)?;
+        self.finished |= frame.is_some();
+        Ok(frame)
+    }
+
+    fn mode_status(&self) -> Result<(), ProgressiveIdrDecodeError> {
+        self.refusal
+            .map_or(Ok(()), |error| Err(ProgressiveIdrDecodeError::Mode(error)))
+    }
+
+    fn admit_mode(
+        &self,
+        nal: &NalUnit,
+    ) -> Result<Option<PictureIdentity>, ProgressiveIdrModeError> {
+        use ProgressiveIdrModeError as Mode;
+
+        match nal.nal_unit_type {
+            NalUnitType::Sps | NalUnitType::Pps if self.picture.is_some() => {
+                Err(Mode::LateParameterSet)
+            }
+            NalUnitType::Sps
+            | NalUnitType::Pps
+            | NalUnitType::Sei
+            | NalUnitType::AccessUnitDelimiter
+            | NalUnitType::EndOfSequence
+            | NalUnitType::EndOfStream
+            | NalUnitType::FillerData => Ok(None),
+            NalUnitType::Slice
+            | NalUnitType::SliceDataA
+            | NalUnitType::SliceDataB
+            | NalUnitType::SliceDataC => Err(Mode::NonIdrSlice),
+            NalUnitType::Other(_) => Err(Mode::UnsupportedNal),
+            NalUnitType::SliceIdr => self.admit_idr(nal).map(Some),
+        }
+    }
+
+    fn admit_idr(&self, nal: &NalUnit) -> Result<PictureIdentity, ProgressiveIdrModeError> {
+        use ProgressiveIdrModeError as Mode;
+
+        let mut reader = BitstreamReader::new(&nal.rbsp);
+        let first_mb = reader.read_ue().map_err(|_| Mode::InvalidSliceHeader)?;
+        if self.finished || (self.picture.is_some() && first_mb == 0) {
+            return Err(Mode::AdditionalPicture);
+        }
+        if self.picture.is_none() && first_mb != 0 {
+            return Err(Mode::MissingFirstSlice);
+        }
+        let slice_type = reader.read_ue().map_err(|_| Mode::InvalidSliceHeader)?;
+        if !matches!(slice_type, 2 | 7) {
+            return Err(Mode::NonIntraSlice);
+        }
+        let pps_id = reader.read_ue().map_err(|_| Mode::InvalidSliceHeader)?;
+        let decoder = &self.inner.inner.inner.decoder;
+        let pps = decoder
+            .pps_table
+            .get(&pps_id)
+            .ok_or(Mode::InvalidSliceHeader)?;
+        let sps = decoder
+            .sps_table
+            .get(&pps.seq_parameter_set_id)
+            .ok_or(Mode::InvalidSliceHeader)?;
+        if !sps.frame_mbs_only_flag {
+            return Err(Mode::InterlacedSequence);
+        }
+        // With progressive IDR and intra coding already checked, this header cannot
+        // enter the reference modification, weight-table or adaptive marking loops.
+        let (header, _) =
+            parse_slice_header(&nal.rbsp, sps, pps, nal.nal_unit_type, nal.nal_ref_idc)
+                .map_err(|_| Mode::InvalidSliceHeader)?;
+        debug_assert_eq!(header.slice_type, SliceType::I);
+        if header.redundant_pic_cnt != 0 {
+            return Err(Mode::AdditionalPicture);
+        }
+        let identity = PictureIdentity {
+            pps: pps_id,
+            frame_num: header.frame_num,
+            idr_pic_id: header.idr_pic_id,
+            pic_order_cnt_lsb: header.pic_order_cnt_lsb,
+            delta_pic_order_cnt_bottom: header.delta_pic_order_cnt_bottom,
+            delta_pic_order_cnt: header.delta_pic_order_cnt,
+        };
+        if self.picture.is_some_and(|picture| picture != identity) {
+            return Err(Mode::AdditionalPicture);
+        }
+        Ok(identity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::Decoder;
+    use crate::nal::parse_annex_b;
+
+    const MULTISLICE_IDR: &[u8] = include_bytes!("../../testdata/ms_cabac_i4_test.h264");
+    const PROGRESSIVE_P_STREAM: &[u8] = include_bytes!("../../testdata/ms_cavlc_p_test.h264");
+
+    fn decoder_for(nals: &[NalUnit]) -> ProgressiveIdrDecoder {
+        let bytes = nals.iter().map(|nal| nal.rbsp.len()).sum();
+        ProgressiveIdrDecoder::new(128, 256 * 1024, nals.len(), bytes)
+    }
+
+    #[test]
+    fn bounded_progressive_idr_accepts_four_cabac_slices() {
+        let nals = parse_annex_b(MULTISLICE_IDR);
+        assert_eq!(
+            nals.iter()
+                .filter(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+                .count(),
+            4
+        );
+        let mut bounded = decoder_for(&nals);
+        let mut legacy = Decoder::new();
+        for nal in &nals {
+            bounded.decode_nal(nal).unwrap();
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        assert_eq!(
+            (
+                bounded.inner.remaining_nals,
+                bounded.inner.remaining_rbsp_bytes
+            ),
+            (0, 0)
+        );
+        let bounded_frame = bounded.flush().unwrap().expect("bounded picture");
+        let legacy_frame = legacy.flush().expect("legacy picture");
+        assert_eq!((bounded_frame.width, bounded_frame.height), (64, 64));
+        assert!(
+            bounded_frame.y == legacy_frame.y
+                && bounded_frame.u == legacy_frame.u
+                && bounded_frame.v == legacy_frame.v
+        );
+        assert!(bounded.flush().unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_progressive_idr_refuses_a_normal_non_idr_before_publication() {
+        let nals = parse_annex_b(PROGRESSIVE_P_STREAM);
+        let first_inter = nals
+            .iter()
+            .position(|nal| nal.nal_unit_type == NalUnitType::Slice)
+            .expect("a stock non-IDR slice");
+        let mut bounded = decoder_for(&nals);
+        let mut legacy = Decoder::new();
+        for nal in &nals[..first_inter] {
+            bounded.decode_nal(nal).unwrap();
+            assert!(legacy.decode_nal(nal).unwrap().is_none());
+        }
+        assert!(bounded.picture.is_some());
+        assert!(bounded.inner.inner.inner.decoder.pending.is_some());
+        assert!(
+            legacy.decode_nal(&nals[first_inter]).unwrap().is_some(),
+            "the legacy call publishes its prior picture"
+        );
+        assert!(matches!(
+            bounded.decode_nal(&nals[first_inter]),
+            Err(ProgressiveIdrDecodeError::Mode(
+                ProgressiveIdrModeError::NonIdrSlice
+            ))
+        ));
+        assert!(
+            bounded.inner.inner.inner.decoder.pending.is_some(),
+            "mode refusal must precede finalization"
+        );
+        assert!(matches!(
+            bounded.flush(),
+            Err(ProgressiveIdrDecodeError::Mode(
+                ProgressiveIdrModeError::NonIdrSlice
+            ))
+        ));
+    }
+
+    #[test]
+    fn bounded_progressive_idr_refuses_a_second_ordinary_picture_start() {
+        let nals = parse_annex_b(MULTISLICE_IDR);
+        let first = nals
+            .iter()
+            .find(|nal| nal.nal_unit_type == NalUnitType::SliceIdr)
+            .unwrap();
+        let mut bounded = ProgressiveIdrDecoder::new(
+            128,
+            256 * 1024,
+            nals.len() + 1,
+            nals.iter().map(|nal| nal.rbsp.len()).sum::<usize>() + first.rbsp.len(),
+        );
+        for nal in &nals {
+            bounded.decode_nal(nal).unwrap();
+        }
+        assert!(matches!(
+            bounded.decode_nal(first),
+            Err(ProgressiveIdrDecodeError::Mode(
+                ProgressiveIdrModeError::AdditionalPicture
+            ))
+        ));
+        assert!(matches!(
+            bounded.flush(),
+            Err(ProgressiveIdrDecodeError::Mode(
+                ProgressiveIdrModeError::AdditionalPicture
+            ))
+        ));
+    }
+}
