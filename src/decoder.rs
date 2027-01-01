@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use crate::bitstream::BitstreamReader;
 use crate::deblock::{self, MbInfo, MbType};
@@ -17,7 +18,7 @@ use crate::pixel::Pixel;
 use crate::pps::{parse_pps, Pps};
 use crate::slice::{parse_slice_header, SliceHeader, SliceType, MMCO_DIFF_BITS};
 use crate::slice_context::{SliceContext, SliceParams};
-use crate::sps::{parse_sps, Sps};
+use crate::sps::{parse_sps, parse_sps_with_offset_admission, Sps};
 
 mod progressive_idr;
 pub use progressive_idr::{
@@ -501,6 +502,7 @@ impl std::error::Error for PictureLimitedDecodeError {
 struct PictureStorageBudget {
     limit: usize,
     refusal: Option<PictureStorageLimitExceeded>,
+    parameter_set_bytes: Option<usize>,
 }
 
 impl PictureStorageBudget {
@@ -522,6 +524,8 @@ impl PictureStorageBudget {
         if self.refusal.is_some() {
             return false;
         }
+        let required =
+            required.and_then(|bytes| bytes.checked_add(self.parameter_set_bytes.unwrap_or(0)));
         if required.is_none_or(|bytes| bytes > self.limit) {
             self.refusal = Some(PictureStorageLimitExceeded {
                 required,
@@ -529,6 +533,17 @@ impl PictureStorageBudget {
             });
             return false;
         }
+        true
+    }
+
+    fn admit_parameter_set(&mut self, incoming: usize, replaced: usize) -> bool {
+        if !self.admit(Some(incoming)) {
+            return false;
+        }
+        // Both payloads are live before replacing the old table entry.
+        self.parameter_set_bytes = self
+            .parameter_set_bytes
+            .map(|retained| retained - replaced + incoming);
         true
     }
 }
@@ -555,6 +570,7 @@ impl PictureLimitedDecoder {
         inner.budget.picture_storage = Some(PictureStorageBudget {
             limit: max_picture_storage_bytes,
             refusal: None,
+            parameter_set_bytes: None,
         });
         Self { inner }
     }
@@ -805,10 +821,21 @@ impl Decoder {
         #[cfg(feature = "profile")]
         let _profile_timer = crate::profile::PhaseTimer::start(crate::profile::Phase::DecodeNal);
         match nal.nal_unit_type {
-            NalUnitType::Sps | NalUnitType::Pps => (
-                None,
-                store_parameter_set(&mut self.sps_table, &mut self.pps_table, &mut self.dpb, nal),
-            ),
+            NalUnitType::Sps | NalUnitType::Pps => {
+                let storage = budget
+                    .and_then(|budget| budget.picture_storage.as_mut())
+                    .filter(|storage| storage.parameter_set_bytes.is_some());
+                (
+                    None,
+                    store_parameter_set_with_storage(
+                        &mut self.sps_table,
+                        &mut self.pps_table,
+                        &mut self.dpb,
+                        nal,
+                        storage,
+                    ),
+                )
+            }
             NalUnitType::Sei => (None, Ok(())),
             NalUnitType::SliceIdr | NalUnitType::Slice => {
                 if is_redundant_slice(&self.sps_table, &self.pps_table, nal) {
@@ -1101,15 +1128,45 @@ pub(crate) fn check_supported(sps: &Sps) -> Result<(), DecodeError> {
 
 /// Parse an SPS or PPS NAL and store it in the parameter-set tables. An SPS
 /// also updates the DPB's reference frame capacity.
+#[cfg(feature = "std")]
 pub(crate) fn store_parameter_set(
     sps_table: &mut BTreeMap<u32, Arc<Sps>>,
     pps_table: &mut BTreeMap<u32, Arc<Pps>>,
     dpb: &mut Dpb,
     nal: &NalUnit,
 ) -> Result<(), DecodeError> {
+    store_parameter_set_with_storage(sps_table, pps_table, dpb, nal, None)
+}
+
+fn sps_payload_bytes(sps: &Sps) -> usize {
+    size_of::<Sps>() + sps.offset_for_ref_frame.len() * size_of::<i32>()
+}
+
+fn store_parameter_set_with_storage(
+    sps_table: &mut BTreeMap<u32, Arc<Sps>>,
+    pps_table: &mut BTreeMap<u32, Arc<Pps>>,
+    dpb: &mut Dpb,
+    nal: &NalUnit,
+    mut storage: Option<&mut PictureStorageBudget>,
+) -> Result<(), DecodeError> {
     match nal.nal_unit_type {
         NalUnitType::Sps => {
-            let sps = parse_sps(&nal.rbsp)?;
+            let sps = if let Some(storage) = storage.as_deref_mut() {
+                parse_sps_with_offset_admission(
+                    &nal.rbsp,
+                    Some(&mut |count| storage.admit(count.checked_mul(size_of::<i32>()))),
+                )?
+            } else {
+                parse_sps(&nal.rbsp)?
+            };
+            if let Some(storage) = storage {
+                let replaced = sps_table
+                    .get(&sps.seq_parameter_set_id)
+                    .map_or(0, |previous| sps_payload_bytes(previous));
+                if !storage.admit_parameter_set(sps_payload_bytes(&sps), replaced) {
+                    return Ok(());
+                }
+            }
             dpb.set_max_ref_frames(sps.max_num_ref_frames);
             sps_table.insert(sps.seq_parameter_set_id, Arc::new(sps));
         }
@@ -1122,6 +1179,14 @@ pub(crate) fn store_parameter_set(
             };
             let sps_ref = pps_id_sps.and_then(|id| sps_table.get(&id)).map(|s| &**s);
             let pps = parse_pps(&nal.rbsp, sps_ref)?;
+            if let Some(storage) = storage {
+                let replaced = pps_table
+                    .get(&pps.pic_parameter_set_id)
+                    .map_or(0, |_| size_of::<Pps>());
+                if !storage.admit_parameter_set(size_of::<Pps>(), replaced) {
+                    return Ok(());
+                }
+            }
             pps_table.insert(pps.pic_parameter_set_id, Arc::new(pps));
         }
         _ => {}
@@ -3148,6 +3213,7 @@ mod tests {
             let mut budget = PictureStorageBudget {
                 limit,
                 refusal: None,
+                parameter_set_bytes: None,
             };
             let mut admit = |dpb: &Dpb, bytes| budget.admit_gap_picture(dpb, Some(0), bytes);
             let completed = dpb.fill_frame_num_gap(next, 16, Some(&mut admit));
